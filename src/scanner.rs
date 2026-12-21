@@ -1,8 +1,9 @@
-//! 扫描引擎：并行目录遍历，统计实际磁盘占用（allocated size）。
+//! 扫描引擎：并行目录遍历 + 流式结果。
 //!
+//! - 大小口径：默认使用 `DirEntry` 缓存元数据中的逻辑大小（零额外系统调用）；
+//!   「实际占用」口径（压缩/稀疏/OneDrive）为后续可选模式；
 //! - 多线程：rayon 并行处理子目录；
-//! - 大小口径：`GetCompressedFileSizeW` 取实际占用（兼容稀疏文件/压缩/OneDrive 按需文件），
-//!   失败时回退到文件逻辑长度；
+//! - 流式：一级子目录扫完一个发送一个，UI 增量渲染，无需等待全量完成；
 //! - 跳过规则：回收站、系统卷信息、页面文件、休眠文件、符号链接与 reparse point；
 //! - 无法访问的目录计入 `inaccessible`，不中断整体扫描。
 
@@ -10,7 +11,7 @@ use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc;
 
 use crate::model::{DirNode, Tree};
 
@@ -74,24 +75,96 @@ pub fn list_drives() -> Vec<DriveInfo> {
 
 /// 递归扫描之前的中间结构（子树完成后统一展平成 arena，避免多线程写 Vec）。
 #[derive(Debug)]
-struct RawNode {
-    name: String,
-    path: PathBuf,
-    size: u64,
-    files: u64,
-    children: Vec<RawNode>,
+pub struct RawNode {
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub files: u64,
+    pub children: Vec<RawNode>,
 }
 
-/// 扫描给定根目录（通常是某个盘的根），返回 arena 树。
-pub fn scan(root: PathBuf, cancel: &AtomicBool, counter: &ScanCounter) -> Tree {
-    let raw = scan_dir(&root, cancel, counter);
-    let mut tree = Tree::default();
-    let root_id = flatten(&mut tree, raw, 0);
-    tree.root = root_id;
-    tree
+/// 流式扫描消息。
+pub enum ScanMsg {
+    /// 根节点就绪（仅含根目录直属文件的大小）。
+    Root(RawNode),
+    /// 一个一级子目录的子树扫描完成。
+    Dir(RawNode),
+    /// 全部完成（或已取消）。
+    Done,
 }
 
-fn flatten(tree: &mut Tree, raw: RawNode, parent: usize) -> usize {
+/// 扫描给定根目录（通常是某个盘的根），结果通过 channel 流式发送。
+pub fn scan(root: PathBuf, cancel: &AtomicBool, counter: &ScanCounter, tx: &mpsc::Sender<ScanMsg>) {
+    let mut root_raw = RawNode {
+        name: root.to_string_lossy().into_owned(),
+        path: root.clone(),
+        size: 0,
+        files: 0,
+        children: Vec::new(),
+    };
+
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    match fs::read_dir(&root) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some((p, size)) = classify(&entry) {
+                    match size {
+                        Some(size) => {
+                            root_raw.size += size;
+                            root_raw.files += 1;
+                            counter.add_file(size);
+                        }
+                        None => subdirs.push(p),
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            counter.inaccessible.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let _ = tx.send(ScanMsg::Root(root_raw));
+
+    // 并行扫描子目录，完成一个发送一个
+    subdirs.par_iter().for_each(|p| {
+        let raw = scan_dir(p, cancel, counter);
+        let _ = tx.send(ScanMsg::Dir(raw));
+    });
+    let _ = tx.send(ScanMsg::Done);
+}
+
+/// 判定条目类型：跳过/文件(返回大小)/目录(待递归)。
+/// 返回 `Some((path, None))` = 子目录，`Some((path, Some(size)))` = 文件。
+fn classify(entry: &fs::DirEntry) -> Option<(PathBuf, Option<u64>)> {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    if SKIP_NAMES.contains(&name.as_ref()) {
+        return None;
+    }
+    let file_type = entry.file_type().ok()?;
+    if file_type.is_symlink() {
+        return None;
+    }
+    let p = entry.path();
+    if file_type.is_dir() {
+        // 跳过 junction / mount point 等 reparse point，防止环和重复计数。
+        if is_reparse_point(&p) {
+            return None;
+        }
+        Some((p, None))
+    } else {
+        // 逻辑大小：Windows 下 DirEntry 元数据来自 FindFirstFileExW 的缓存，
+        // 不产生额外系统调用。
+        let size = entry.metadata().ok().map(|m| m.len()).unwrap_or(0);
+        Some((p, Some(size)))
+    }
+}
+
+/// 把一棵 RawNode 子树展平后挂到 `parent` 下，返回新根节点 id。
+pub fn append_tree(tree: &mut Tree, raw: RawNode, parent: usize) -> usize {
     let id = tree.nodes.len();
     tree.nodes.push(DirNode {
         name: raw.name,
@@ -102,7 +175,7 @@ fn flatten(tree: &mut Tree, raw: RawNode, parent: usize) -> usize {
         children: Vec::with_capacity(raw.children.len()),
     });
     for child in raw.children {
-        let child_id = flatten(tree, child, id);
+        let child_id = append_tree(tree, child, id);
         tree.nodes[id].children.push(child_id);
     }
     id
@@ -130,40 +203,19 @@ fn scan_dir(path: &Path, cancel: &AtomicBool, counter: &ScanCounter) -> RawNode 
     };
 
     let mut subdirs: Vec<PathBuf> = Vec::new();
-    for entry in entries {
+    for entry in entries.flatten() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if SKIP_NAMES.contains(&name.as_ref()) {
-            continue;
-        }
-        let file_type = match entry.file_type() {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        if file_type.is_symlink() {
-            continue;
-        }
-        let p = entry.path();
-        if file_type.is_dir() {
-            // 跳过 junction / mount point 等 reparse point，防止环和重复计数。
-            if is_reparse_point(&p) {
-                continue;
+        if let Some((p, size)) = classify(&entry) {
+            match size {
+                Some(size) => {
+                    node.size += size;
+                    node.files += 1;
+                    counter.add_file(size);
+                }
+                None => subdirs.push(p),
             }
-            subdirs.push(p);
-        } else {
-            let size = allocated_size(&p)
-                .or_else(|| entry.metadata().ok().map(|m| m.len()))
-                .unwrap_or(0);
-            node.size += size;
-            node.files += 1;
-            counter.add_file(size);
         }
     }
 
@@ -184,7 +236,6 @@ fn scan_dir(path: &Path, cancel: &AtomicBool, counter: &ScanCounter) -> RawNode 
 /// 将路径转为 `\\?\` 长路径形式，供 Win32 API 使用（突破 260 字符限制）。
 #[cfg(windows)]
 fn to_wide(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
     let s = path.as_os_str();
     let s = if s.to_string_lossy().starts_with("\\\\?\\") {
         s.to_string_lossy().into_owned()
@@ -194,28 +245,6 @@ fn to_wide(path: &Path) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 文件在磁盘上的实际占用字节数（考虑压缩/稀疏文件/OneDrive 占位）。
-#[cfg(windows)]
-fn allocated_size(path: &Path) -> Option<u64> {
-    use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
-    let wide = to_wide(path);
-    unsafe {
-        let mut high: u32 = 0;
-        let low = GetCompressedFileSizeW(wide.as_ptr(), &mut high);
-        if low == 0xFFFF_FFFF && GetLastError() != 0 {
-            None
-        } else {
-            Some(((high as u64) << 32) | low as u64)
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn allocated_size(path: &Path) -> Option<u64> {
-    std::fs::metadata(path).ok().map(|m| m.len())
-}
-
 /// 判断路径是否为 reparse point（junction / symlink / mount point）。
 #[cfg(windows)]
 fn is_reparse_point(path: &Path) -> bool {
@@ -223,7 +252,8 @@ fn is_reparse_point(path: &Path) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const INVALID: u32 = 0xFFFF_FFFF;
     let wide = to_wide(path);
-    unsafe { GetFileAttributesW(wide.as_ptr()) != INVALID }
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    attrs != INVALID && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
 #[cfg(not(windows))]
@@ -238,7 +268,7 @@ fn drive_space(path: &Path) -> Option<(u64, u64)> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     let wide: Vec<u16> = path
         .as_os_str()
-        .encode_utf16()
+        .encode_wide()
         .chain(std::iter::once(0))
         .collect();
     let mut free: u64 = 0;

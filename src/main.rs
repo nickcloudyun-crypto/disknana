@@ -64,7 +64,10 @@ fn load_cjk_font(ctx: &egui::Context) {
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data
-                .insert("cjk".to_owned(), egui::FontData::from_owned(bytes));
+                .insert(
+                    "cjk".to_owned(),
+                    std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                );
             for family in [
                 egui::FontFamily::Proportional,
                 egui::FontFamily::Monospace,
@@ -92,7 +95,7 @@ struct DisknanaApp {
     scanning: bool,
     cancel: Arc<AtomicBool>,
     counter: Arc<ScanCounter>,
-    done_rx: Option<mpsc::Receiver<Tree>>,
+    scan_rx: Option<mpsc::Receiver<scanner::ScanMsg>>,
     scan_started: Option<Instant>,
     scan_secs: f64,
     status_msg: String,
@@ -112,7 +115,7 @@ impl DisknanaApp {
             scanning: false,
             cancel: Arc::new(AtomicBool::new(false)),
             counter: Arc::new(ScanCounter::default()),
-            done_rx: None,
+            scan_rx: None,
             scan_started: None,
             scan_secs: 0.0,
             status_msg: "就绪".to_owned(),
@@ -137,10 +140,9 @@ impl DisknanaApp {
         let counter = self.counter.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let tree = scanner::scan(root, &cancel, &counter);
-            let _ = tx.send(tree);
+            scanner::scan(root, &cancel, &counter, &tx);
         });
-        self.done_rx = Some(rx);
+        self.scan_rx = Some(rx);
         self.scanning = true;
         self.scan_started = Some(Instant::now());
         self.tree = None;
@@ -153,39 +155,65 @@ impl DisknanaApp {
         if !self.scanning {
             return;
         }
-        // 扫描中保持刷新进度。
-        if let Some(rx) = &self.done_rx {
+        // 扫描中保持刷新进度（边扫边渲染）。
+        let Some(rx) = self.scan_rx.take() else {
+            return;
+        };
+        let mut finished = false;
+        loop {
             match rx.try_recv() {
-                Ok(tree) => {
+                Ok(scanner::ScanMsg::Root(raw)) => {
+                    let mut tree = Tree::default();
+                    let root = scanner::append_tree(&mut tree, raw, 0);
+                    tree.root = root;
+                    self.view_root = root;
+                    self.expanded.insert(root);
                     self.tree = Some(tree);
-                    self.view_root = self.tree.as_ref().unwrap().root;
-                    if let Some(t) = &self.tree {
-                        self.expanded.insert(t.root);
+                }
+                Ok(scanner::ScanMsg::Dir(raw)) => {
+                    if let Some(tree) = &mut self.tree {
+                        let root = tree.root;
+                        let id = scanner::append_tree(tree, raw, root);
+                        let (size, files) = {
+                            let n = &tree.nodes[id];
+                            (n.size, n.files)
+                        };
+                        tree.nodes[root].children.push(id);
+                        tree.nodes[root].size += size;
+                        tree.nodes[root].files += files;
                     }
-                    self.scanning = false;
-                    self.done_rx = None;
-                    self.scan_secs = self.scan_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-                    let files = self.counter.files.load(Ordering::Relaxed);
-                    let inacc = self.counter.inaccessible.load(Ordering::Relaxed);
-                    self.status_msg = format!(
-                        "扫描完成：{} 个文件，{} 个目录不可访问，用时 {:.1}s",
-                        files, inacc, self.scan_secs
-                    );
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    self.status_msg = format!(
-                        "正在扫描 {}: … {} 个文件，{}",
-                        self.drives[self.drive_idx].letter,
-                        self.counter.files.load(Ordering::Relaxed),
-                        fmt_size(self.counter.bytes.load(Ordering::Relaxed)),
-                    );
+                Ok(scanner::ScanMsg::Done) => {
+                    finished = true;
+                    break;
                 }
+                Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.scanning = false;
-                    self.done_rx = None;
-                    self.status_msg = "扫描中断".to_owned();
+                    finished = true;
+                    break;
                 }
             }
+        }
+        if finished {
+            self.scanning = false;
+            self.scan_secs = self
+                .scan_started
+                .map(|t| t.elapsed().as_secs_f64())
+                .unwrap_or(0.0);
+            let files = self.counter.files.load(Ordering::Relaxed);
+            let inacc = self.counter.inaccessible.load(Ordering::Relaxed);
+            self.status_msg = format!(
+                "扫描完成：{} 个文件，{} 个目录不可访问，用时 {:.1}s",
+                files, inacc, self.scan_secs
+            );
+        } else {
+            self.scan_rx = Some(rx);
+            self.status_msg = format!(
+                "正在扫描 {}: … {} 个文件，{}",
+                self.drives[self.drive_idx].letter,
+                self.counter.files.load(Ordering::Relaxed),
+                fmt_size(self.counter.bytes.load(Ordering::Relaxed)),
+            );
         }
     }
 
@@ -221,7 +249,10 @@ impl eframe::App for DisknanaApp {
                 ui.label(egui::RichText::new("◫ Disknana").strong().size(16.0));
                 ui.separator();
 
-                let drive_text = if self.drives.is_empty() {
+                let drive_list = &self.drives;
+                let drive_idx = self.drive_idx;
+                let mut picked_drive: Option<usize> = None;
+                let drive_text = if drive_list.is_empty() {
                     "无磁盘".to_owned()
                 } else {
                     let d = &self.drives[self.drive_idx];
@@ -239,7 +270,7 @@ impl eframe::App for DisknanaApp {
                 egui::ComboBox::from_id_salt("drive")
                     .selected_text(drive_text)
                     .show_ui(ui, |ui| {
-                        for (i, d) in self.drives.iter().enumerate() {
+                        for (i, d) in drive_list.iter().enumerate() {
                             let text = if d.total > 0 {
                                 format!(
                                     "{} · {} 可用 / {}",
@@ -250,23 +281,23 @@ impl eframe::App for DisknanaApp {
                             } else {
                                 d.label.clone()
                             };
-                            if ui
-                                .selectable_label(self.drive_idx == i, text)
-                                .clicked()
-                            {
-                                self.drive_idx = i;
-                                self.start_scan();
+                            if ui.selectable_label(drive_idx == i, text).clicked() {
+                                picked_drive = Some(i);
                             }
                         }
                     });
+                if let Some(i) = picked_drive {
+                    self.drive_idx = i;
+                    self.start_scan();
+                }
 
                 ui.separator();
                 ui.label("着色:");
                 egui::ComboBox::from_id_salt("colormode")
                     .selected_text("按一级目录")
                     .show_ui(ui, |ui| {
-                        ui.selectable_label(true, "按一级目录");
-                        ui.selectable_label(false, "按文件类型（规划中）");
+                        let _ = ui.selectable_label(true, "按一级目录");
+                        let _ = ui.selectable_label(false, "按文件类型（规划中）");
                     });
 
                 ui.separator();
@@ -341,7 +372,13 @@ impl eframe::App for DisknanaApp {
                 let filter = self.filter.clone();
                 if let Some(tree) = &self.tree {
                     let root = tree.root;
-                    show_tree_node(ui, self, tree, root, 0, &filter);
+                    let DisknanaApp {
+                        selected,
+                        view_root,
+                        expanded,
+                        ..
+                    } = self;
+                    show_tree_node(ui, tree, root, 0, &filter, selected, view_root, expanded);
                 } else {
                     ui.centered_and_justified(|ui| {
                         if self.scanning {
@@ -396,47 +433,48 @@ impl eframe::App for DisknanaApp {
 }
 
 /// 目录树递归渲染。
+#[allow(clippy::too_many_arguments)]
 fn show_tree_node(
     ui: &mut egui::Ui,
-    app: &mut DisknanaApp,
     tree: &Tree,
     id: usize,
     depth: usize,
     filter: &str,
+    selected: &mut Option<usize>,
+    view_root: &mut usize,
+    expanded: &mut HashSet<usize>,
 ) {
     let node = tree.node(id);
-    let matches = filter.is_empty()
-        || node.name.to_lowercase().contains(&filter.to_lowercase())
+    let f = filter.to_lowercase();
+    let matches = f.is_empty()
+        || node.name.to_lowercase().contains(&f)
         || node
             .path
             .to_string_lossy()
             .to_lowercase()
-            .contains(&filter.to_lowercase());
+            .contains(&f);
 
     // 筛选时：不匹配且子树也无匹配 → 整棵子树隐藏
-    if !filter.is_empty() && !matches && !node.children.iter().any(|&c| {
-        let n = tree.node(c);
-        n.name.to_lowercase().contains(&filter.to_lowercase())
-            || subtree_matches(tree, c, filter)
-    }) {
+    if !f.is_empty() && !matches && !subtree_matches(tree, id, &f) {
         return;
     }
 
     ui.horizontal(|ui| {
         ui.add_space(depth as f32 * 14.0);
         let has_children = !node.children.is_empty();
-        let expanded = app.expanded.contains(&id) || !filter.is_empty();
+        let is_expanded = expanded.contains(&id) || !f.is_empty();
         if has_children {
-            let arrow = if expanded { "▾" } else { "▸" };
+            let arrow = if is_expanded { "▾" } else { "▸" };
             if ui
                 .selectable_label(false, arrow)
                 .interact(egui::Sense::click())
                 .clicked()
+                && f.is_empty()
             {
-                if expanded && filter.is_empty() {
-                    app.expanded.remove(&id);
+                if is_expanded {
+                    expanded.remove(&id);
                 } else {
-                    app.expanded.insert(id);
+                    expanded.insert(id);
                 }
             }
         } else {
@@ -448,8 +486,8 @@ fn show_tree_node(
         } else {
             node.name.clone()
         };
-        let is_sel = app.selected == Some(id);
-        let is_view = app.view_root == id;
+        let is_sel = *selected == Some(id);
+        let is_view = *view_root == id;
         let text = egui::RichText::new(format!("📁 {}", label)).size(12.5);
         let text = if is_view {
             text.color(egui::Color32::LIGHT_BLUE).strong()
@@ -459,11 +497,13 @@ fn show_tree_node(
         let resp = ui.selectable_label(is_sel, text);
         resp.clone().on_hover_text(node.path.to_string_lossy());
         if resp.double_clicked() {
-            app.selected = Some(id);
-            app.view_root = id;
-            app.expand_to(id);
+            *selected = Some(id);
+            *view_root = id;
+            for anc in tree.ancestors(id) {
+                expanded.insert(anc);
+            }
         } else if resp.clicked() {
-            app.selected = Some(id);
+            *selected = Some(id);
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -475,21 +515,21 @@ fn show_tree_node(
         });
     });
 
-    if expanded {
+    let show_children = expanded.contains(&id) || !f.is_empty();
+    if show_children {
         // 按大小降序
         let mut children = node.children.clone();
         children.sort_by_key(|&c| std::cmp::Reverse(tree.node(c).size));
         for child in children {
-            show_tree_node(ui, app, tree, child, depth + 1, filter);
+            show_tree_node(ui, tree, child, depth + 1, filter, selected, view_root, expanded);
         }
     }
 }
 
-fn subtree_matches(tree: &Tree, id: usize, filter: &str) -> bool {
-    let f = filter.to_lowercase();
+fn subtree_matches(tree: &Tree, id: usize, f: &str) -> bool {
     tree.node(id).children.iter().any(|&c| {
         let n = tree.node(c);
-        n.name.to_lowercase().contains(&f) || subtree_matches(tree, c, filter)
+        n.name.to_lowercase().contains(f) || subtree_matches(tree, c, f)
     })
 }
 
@@ -557,7 +597,7 @@ fn paint_node(
         } else {
             egui::Color32::from_black_alpha(120)
         };
-        let stroke_width = if is_sel { 2.0 } else { 1.0 };
+        let stroke_width = if is_sel { 2.0 } else { 1.0_f32 };
         painter.rect_stroke(
             c_egui,
             0.0,
@@ -584,7 +624,7 @@ fn paint_node(
 
         // 悬浮明细 + 点击交互
         let resp = ui.interact(c_egui, egui::Id::new(("tm", child_id)), egui::Sense::click());
-        resp.on_hover_text(format!(
+        let resp = resp.on_hover_text(format!(
             "{} — {}（{} 个文件）\n{}",
             child.name,
             fmt_size(child.size),
