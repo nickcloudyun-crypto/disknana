@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Diskana · 终端风</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#050805; color:#33ff66; font-family:"Cascadia Code","JetBrains Mono",Consolas,monospace;
+         height:100vh; padding:24px 32px; overflow-y:auto; font-size:14px; line-height:1.7; }
+  .title { color:#e8ffe8; font-weight:700; font-size:16px; letter-spacing:1px; }
+  .dim { color:#1a8a3a; } .acc { color:#ffd75f; } .cyan { color:#5fd7ff; } .red { color:#ff6b6b; }
+  hr { border:none; border-top:1px dashed #1a5c2e; margin:10px 0; }
+  pre { font:inherit; }
+  .bar-bg { color:#123a20; }
+  kbd { background:#0f2416; border:1px solid #1a5c2e; border-radius:3px; padding:0 5px; color:#a6ffb0; }
+  table { border-collapse:collapse; font:inherit; }
+  td,th { padding:0 18px 0 0; text-align:left; }
+  th { color:#1a8a3a; font-weight:400; }
+  .r { text-align:right; }
+</style>
+</head>
+<body>
+<pre>
+<span class="title">DISKANA v0.3.1</span>  <span class="dim">— local mode, no network · pid 4212</span>
+
+<span class="cyan">$</span> diskana scan C:\ --apps <span class="dim">--size=allocated</span>
+<span class="dim">▸ enumerating volumes ... ok (3 found)
+▸ resolving app ownership (registry / appx / portable) ... ok (217 apps, 2.1s)
+▸ walking filesystem ▓▓▓▓▓▓▓▓▓▓▓░░░░░ 68%  1,412,903 files, 00:41 elapsed</span>
+
+VOLUMES
+  <span class="cyan">C:\</span>  NTFS   500.0 GB  [<span class="bar-bg">███████████████▓░░░░░░</span>]  78% used   <span class="red">⚠ low space</span>
+  <span class="cyan">D:\</span>  NTFS  2000.0 GB  [<span class="bar-bg">████████▌░░░░░░░░░░░░░</span>]  42% used
+  <span class="cyan">E:\</span>  NTFS  1000.0 GB  [<span class="bar-bg">████████████▏░░░░░░░░░</span>]  61% used
+<hr>
+TOP APPLICATIONS BY SIZE <span class="dim">(install dir + appdata, dedup by file id)</span>
+  #  APP                       SOURCE       SIZE       FILES    SHARE
+  1  Steam 游戏库              portable     128.4 GB   84,211   <span class="bar-bg">███████████████████████████▏</span>
+  2  微信 WeChat               registry     46.2 GB    92,407   <span class="bar-bg">██████████▏</span>
+  3  Visual Studio 2022        registry     31.8 GB    312,044  <span class="bar-bg">██████▉</span>
+  4  Docker Desktop            registry     24.5 GB    5,188    <span class="bar-bg">█████▎</span>
+  5  QQ 音乐                   heuristic    12.9 GB    18,330   <span class="bar-bg">██▊</span>
+  6  Microsoft Edge            appx          9.7 GB    41,872  <span class="bar-bg">██▏</span>
+  7  网易云音乐                 heuristic     8.3 GB     9,014  <span class="bar-bg">█▊</span>
+  8  <span class="dim">(unattributed / 其他)</span>  —           61.5 GB   402,516   <span class="bar-bg">█████████████▌</span>
+<hr>
+QUICK FINDINGS
+  <span class="acc">!</span>  %TEMP% 可清理 .................................. 4.2 GB
+  <span class="acc">!</span> Windows\SoftwareDistribution\Download .......... 3.8 GB
+  <span class="acc">!</span> 回收站 ......................................... 1.6 GB
+  <span class="acc">+</span> 最大单文件: D:\backups\system-2024.vhdx ........ 87.0 GB
+<hr>
+<span class="cyan">$</span> diskana report --run last --format csv --out report.csv
+<span class="dim">✓ written: F:\reports\report.csv (217 rows, 12 KB)</span>
+
+<span class="dim">hint: press</span> <kbd>r</kbd> <span class="dim">to rescan ·</span> <kbd>x</kbd> <span class="dim">export ·</span> <kbd>q</kbd> <span class="dim">quit</span>
+</pre>
+</body>
+</html>

@@ -1,0 +1,4 @@
+# 本机未安装 Visual Studio / Windows SDK（MSVC 链接器不可用），
+# 使用 rust-mingw 自带的 GNU 工具链链接，开箱即用。
+[build]
+target = "x86_64-pc-windows-gnu"

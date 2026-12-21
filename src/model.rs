@@ -1,0 +1,71 @@
+//! 目录树数据模型：使用 arena（Vec + 索引）存储，避免深递归的 Box 树。
+
+use std::path::PathBuf;
+
+#[derive(Debug, Default)]
+pub struct DirNode {
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub files: u64,
+    pub parent: usize,
+    pub children: Vec<usize>,
+}
+
+#[derive(Debug, Default)]
+pub struct Tree {
+    pub nodes: Vec<DirNode>,
+    pub root: usize,
+}
+
+impl Tree {
+    pub fn node(&self, id: usize) -> &DirNode {
+        &self.nodes[id]
+    }
+
+    /// 向上找到该节点所属的一级子目录 id（用于树图着色）。
+    pub fn top_level(&self, mut id: usize) -> usize {
+        if id == self.root {
+            return id;
+        }
+        while self.nodes[id].parent != self.root {
+            let parent = self.nodes[id].parent;
+            if parent == id {
+                break;
+            }
+            id = parent;
+        }
+        id
+    }
+
+    /// 收集 id 到根的路径（含根本身），用于面包屑导航。
+    pub fn ancestors(&self, id: usize) -> Vec<usize> {
+        let mut chain = vec![id];
+        let mut cur = id;
+        while cur != self.root {
+            let parent = self.nodes[cur].parent;
+            if parent == cur {
+                break;
+            }
+            chain.push(parent);
+            cur = parent;
+        }
+        chain.reverse();
+        chain
+    }
+}
+
+/// 人类可读的大小格式化（二进制单位）。
+pub fn fmt_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < 4 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{:.1} {}", v, UNITS[i])
+}

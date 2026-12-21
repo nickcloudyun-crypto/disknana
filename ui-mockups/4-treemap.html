@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Diskana · 树图可视化（WinDirStat 风）</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; font-family:"Segoe UI","Microsoft YaHei",sans-serif; }
+  body { background:#202020; color:#ddd; height:100vh; display:flex; flex-direction:column; overflow:hidden; }
+  .top { height:52px; background:#2b2b2b; border-bottom:1px solid #111; display:flex; align-items:center; padding:0 16px; gap:12px; }
+  .top b { font-size:15px; color:#fff; margin-right:8px; }
+  .top select, .top input { background:#3c3c3c; color:#ddd; border:1px solid #111; border-radius:4px; padding:5px 10px; font-size:12px; }
+  .top button { background:#0e639c; color:#fff; border:none; border-radius:4px; padding:6px 16px; font-size:12px; cursor:pointer; }
+  .wrap { flex:1; display:flex; min-height:0; }
+  /* 左侧目录树 */
+  .tree { width:320px; border-right:1px solid #111; overflow:auto; padding:8px 0; font-size:12px; background:#252526; }
+  .row { display:flex; gap:6px; padding:3px 12px; white-space:nowrap; align-items:center; }
+  .row:hover, .row.sel { background:#094771; color:#fff; }
+  .row .sz { margin-left:auto; color:#999; font-variant-numeric:tabular-nums; }
+  .ind { color:#888; }
+  /* 右侧树图 */
+  .map { flex:1; position:relative; padding:12px; }
+  .grid { display:grid; width:100%; height:100%; grid-template-columns:repeat(20,1fr); grid-auto-rows:1fr; gap:2px; }
+  .cell { border-radius:2px; display:flex; align-items:center; justify-content:center; font-size:10px; color:#000000aa; overflow:hidden; }
+  .cell.big { font-size:12px; font-weight:700; color:#000; }
+  .status { height:26px; background:#007acc; color:#fff; font-size:11px; display:flex; align-items:center; padding:0 16px; gap:24px; }
+</style>
+</head>
+<body>
+<div class="top">
+  <b>◫ Diskana</b>
+  <select><option>C:\ （390 GB 已用）</option><option>D:\</option><option>E:\</option></select>
+  <select><option>按应用着色</option><option>按目录着色</option><option>按文件类型着色</option></select>
+  <input placeholder="🔍 筛选目录 / 应用…" size="18">
+  <button>⟳ 重新扫描</button>
+  <span style="font-size:11px;color:#999;margin-left:auto">拖拽悬浮查看明细 · 双击进入子目录</span>
+</div>
+<div class="wrap">
+  <div class="tree">
+    <div class="row"><span class="ind">▾</span>📁 C:\ <span class="sz">390 GB</span></div>
+    <div class="row" style="padding-left:26px"><span class="ind">▾</span>Program Files <span class="sz">98 GB</span></div>
+    <div class="row sel" style="padding-left:44px"><span class="ind">▸</span>Microsoft Visual Studio <span class="sz">31.8 GB</span></div>
+    <div class="row" style="padding-left:44px"><span class="ind">▸</span>Docker <span class="sz">24.5 GB</span></div>
+    <div class="row" style="padding-left:44px"><span class="ind">▸</span>Common Files <span class="sz">12.1 GB</span></div>
+    <div class="row" style="padding-left:26px"><span class="ind">▸</span>Users <span class="sz">142 GB</span></div>
+    <div class="row" style="padding-left:26px"><span class="ind">▸</span>Windows <span class="sz">52 GB</span></div>
+    <div class="row" style="padding-left:26px"><span class="ind">▸</span>ProgramData <span class="sz">28 GB</span></div>
+    <div class="row" style="padding-left:26px"><span class="ind">▸</span>SteamLibrary <span class="sz">128 GB</span></div>
+    <div class="row" style="padding-left:26px"><span class="ind">▸</span>pagefile.sys <span class="sz">16 GB</span></div>
+    <div class="row" style="padding-left:26px"><span class="ind">▸</span>hiberfil.sys <span class="sz">12 GB</span></div>
+  </div>
+  <div class="map">
+    <!-- 用网格模拟 squarified treemap，块大小示意占比 -->
+    <div class="grid">
+      <div class="cell big" style="grid-column:span 7;grid-row:span 6;background:#569cd6">Steam 128G</div>
+      <div class="cell big" style="grid-column:span 3;grid-row:span 5;background:#4ec9b0">VS 31.8G</div>
+      <div class="cell" style="grid-column:span 2;grid-row:span 4;background:#c586c0">WeChat 46G</div>
+      <div class="cell" style="grid-column:span 2;grid-row:span 3;background:#ce9178">Docker 24G</div>
+      <div class="cell" style="grid-column:span 2;grid-row:span 3;background:#9cdcfe">Users\Docs</div>
+      <div class="cell" style="grid-column:span 2;grid-row:span 2;background:#dcdcaa">Windows</div>
+      <div class="cell" style="grid-column:span 1;grid-row:span 2;background:#6a9955">Edge</div>
+      <div class="cell" style="grid-column:span 1;grid-row:span 2;background:#d16969">QQ音乐</div>
+      <div class="cell" style="background:#b5cea8"></div><div class="cell" style="background:#b5cea8"></div>
+      <div class="cell" style="background:#ffd700"></div><div class="cell" style="background:#ffd700"></div>
+      <div class="cell" style="background:#b5cea8"></div><div class="cell" style="background:#4fc1ff"></div>
+      <div class="cell" style="background:#4fc1ff"></div><div class="cell" style="background:#ffd700"></div>
+      <div class="cell" style="background:#b5cea8"></div><div class="cell" style="background:#4fc1ff"></div>
+      <div class="cell" style="background:#6a9955"></div><div class="cell" style="background:#d16969"></div>
+      <div class="cell" style="background:#b5cea8"></div><div class="cell" style="background:#ffd700"></div>
+      <div class="cell" style="background:#4fc1ff"></div><div class="cell" style="background:#b5cea8"></div>
+      <div class="cell" style="background:#6a9955"></div><div class="cell" style="background:#d16969"></div>
+      <div class="cell" style="background:#ffd700"></div><div class="cell" style="background:#b5cea8"></div>
+    </div>
+  </div>
+</div>
+<div class="status">
+  <span>已选: Microsoft Visual Studio — 31.8 GB（84,302 个文件）</span>
+  <span>路径: C:\Program Files\Microsoft Visual Studio\2022\Community</span>
+  <span style="margin-left:auto">扫描于 2025-06-10 14:32 · 用时 38s</span>
+</div>
+</body>
+</html>

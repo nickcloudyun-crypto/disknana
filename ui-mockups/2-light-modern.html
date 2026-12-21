@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Diskana · 浅色现代（Windows 11 风）</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; font-family:"Segoe UI Variable","Segoe UI","Microsoft YaHei",sans-serif; }
+  body { background:#f3f3f3; color:#1b1b1b; height:100vh; display:flex; overflow:hidden; }
+  .side { width:248px; background:#fbfbfb; border-right:1px solid #e5e5e5; padding:20px 8px; }
+  .logo { font-size:16px; font-weight:600; padding:4px 16px 18px; }
+  .nav a { display:block; padding:9px 16px; margin:2px 8px; border-radius:6px; color:#444; text-decoration:none; font-size:13px; }
+  .nav a.active { background:#e8f1fb; color:#0f6cbd; font-weight:600; }
+  main { flex:1; padding:28px 36px; overflow-y:auto; }
+  h1 { font-size:20px; font-weight:600; }
+  .sub { color:#616161; font-size:12px; margin:4px 0 20px; }
+  /* 顶部存储条：仿 Windows 设置 */
+  .storage-card { background:#fff; border:1px solid #e5e5e5; border-radius:8px; padding:20px 24px; margin-bottom:20px; }
+  .storage-card h3 { font-size:14px; margin-bottom:12px; }
+  .seg { display:flex; height:22px; border-radius:4px; overflow:hidden; gap:2px; margin-bottom:12px; }
+  .seg div { height:100%; }
+  .seg-labels { display:flex; flex-wrap:wrap; gap:16px; font-size:12px; color:#444; }
+  .seg-labels i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; }
+  /* 应用列表 */
+  .apps { background:#fff; border:1px solid #e5e5e5; border-radius:8px; overflow:hidden; }
+  .apps header { padding:14px 20px; font-size:14px; font-weight:600; border-bottom:1px solid #eee; display:flex; justify-content:space-between; }
+  .apps header input { border:1px solid #ddd; border-radius:6px; padding:5px 12px; font-size:12px; width:200px; }
+  .app { display:flex; align-items:center; gap:14px; padding:12px 20px; border-bottom:1px solid #f3f3f3; }
+  .app:hover { background:#f8fbff; }
+  .icon { width:36px; height:36px; border-radius:8px; display:flex; align-items:center; justify-content:center; color:#fff; font-weight:700; font-size:15px; flex-shrink:0; }
+  .app .name { font-size:13px; font-weight:600; }
+  .app .path { font-size:11px; color:#8a8a8a; margin-top:2px; }
+  .grow { flex:1; }
+  .track { width:180px; height:5px; background:#eee; border-radius:3px; overflow:hidden; }
+  .track i { display:block; height:100%; border-radius:3px; }
+  .sz { width:90px; text-align:right; font-size:13px; font-variant-numeric:tabular-nums; }
+  .btn { border:1px solid #ddd; background:#fff; border-radius:6px; padding:5px 14px; font-size:12px; color:#333; cursor:pointer; }
+  .btn.primary { background:#0f6cbd; color:#fff; border-color:#0f6cbd; }
+  .head2 { display:flex; align-items:center; margin:24px 0 12px; }
+  .head2 h2 { font-size:15px; font-weight:600; margin-right:auto; }
+</style>
+</head>
+<body>
+<div class="side">
+  <div class="logo">◫ Diskana</div>
+  <div class="nav">
+    <a class="active">系统存储</a><a>应用占用</a><a>文档与大文件</a>
+    <a>临时文件</a><a>占用趋势</a>
+  </div>
+</div>
+<main>
+  <h1>存储</h1>
+  <p class="sub">本地磁盘 (C:) · NTFS · 已用 390 GB，可用 110 GB</p>
+
+  <div class="storage-card">
+    <h3>空间使用情况</h3>
+    <div class="seg">
+      <div style="flex:34;background:#0f6cbd"></div>
+      <div style="flex:22;background:#5b5fc7"></div>
+      <div style="flex:13;background:#107c10"></div>
+      <div style="flex:7;background:#ca5010"></div>
+      <div style="flex:22;background:#e0e0e0"></div>
+    </div>
+    <div class="seg-labels">
+      <span><i style="background:#0f6cbd"></i>应用 132 GB</span>
+      <span><i style="background:#5b5fc7"></i>系统和保留 86 GB</span>
+      <span><i style="background:#107c10"></i>文档 52 GB</span>
+      <span><i style="background:#ca5010"></i>其他 34 GB</span>
+      <span><i style="background:#e0e0e0"></i>可用 110 GB</span>
+    </div>
+  </div>
+
+  <div class="head2">
+    <h2>应用和游戏（按占用排序）</h2>
+    <button class="btn">导出 CSV</button>
+    <button class="btn primary" style="margin-left:8px">重新扫描</button>
+  </div>
+  <div class="apps">
+    <header>共识别 217 个应用 <input placeholder="🔍 搜索应用…"></header>
+    <div class="app">
+      <div class="icon" style="background:#1b2838">S</div>
+      <div><div class="name">Steam</div><div class="path">D:\SteamLibrary · 便携</div></div>
+      <div class="grow"></div><div class="track"><i style="width:100%;background:#0f6cbd"></i></div>
+      <div class="sz">128.4 GB</div><button class="btn">打开位置</button>
+    </div>
+    <div class="app">
+      <div class="icon" style="background:#07c160">微</div>
+      <div><div class="name">微信</div><div class="path">C:\Users\me\AppData\... Tencent\WeChat · 注册表+数据</div></div>
+      <div class="grow"></div><div class="track"><i style="width:36%;background:#07c160"></i></div>
+      <div class="sz">46.2 GB</div><button class="btn">打开位置</button>
+    </div>
+    <div class="app">
+      <div class="icon" style="background:#5c2d91">VS</div>
+      <div><div class="name">Visual Studio Community 2022</div><div class="path">C:\Program Files\Microsoft Visual Studio · 注册表</div></div>
+      <div class="grow"></div><div class="track"><i style="width:25%;background:#5c2d91"></i></div>
+      <div class="sz">31.8 GB</div><button class="btn">打开位置</button>
+    </div>
+    <div class="app">
+      <div class="icon" style="background:#1d63ed">D</div>
+      <div><div class="name">Docker Desktop</div><div class="path">C:\Users\me\AppData\Local\Docker · 注册表+缓存</div></div>
+      <div class="grow"></div><div class="track"><i style="width:19%;background:#1d63ed"></i></div>
+      <div class="sz">24.5 GB</div><button class="btn">打开位置</button>
+    </div>
+    <div class="app">
+      <div class="icon" style="background:#31c27c">Q</div>
+      <div><div class="name">QQ 音乐</div><div class="path">C:\Users\me\AppData\Local\QQMusic · 启发式匹配</div></div>
+      <div class="grow"></div><div class="track"><i style="width:10%;background:#31c27c"></i></div>
+      <div class="sz">12.9 GB</div><button class="btn">打开位置</button>
+    </div>
+  </div>
+</main>
+</body>
+</html>

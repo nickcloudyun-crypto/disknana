@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Diskana · 深色驾驶舱</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; font-family:"Segoe UI","Microsoft YaHei",sans-serif; }
+  body { background:#0d1117; color:#c9d1d9; height:100vh; display:flex; overflow:hidden; }
+  /* 侧边栏 */
+  .side { width:200px; background:#010409; border-right:1px solid #21262d; padding:20px 0; display:flex; flex-direction:column; }
+  .logo { font-size:20px; font-weight:700; color:#58a6ff; padding:0 24px 20px; }
+  .nav { flex:1; }
+  .nav a { display:block; padding:10px 24px; color:#8b949e; text-decoration:none; font-size:13px; }
+  .nav a.active { background:#1f6feb22; color:#58a6ff; border-right:2px solid #1f6feb; }
+  .foot { padding:16px 24px; font-size:11px; color:#484f58; }
+  /* 主区 */
+  main { flex:1; padding:24px 32px; overflow-y:auto; }
+  h1 { font-size:18px; font-weight:600; margin-bottom:16px; }
+  .vols { display:grid; grid-template-columns:repeat(3,1fr); gap:16px; margin-bottom:24px; }
+  .vol { background:#161b22; border:1px solid #21262d; border-radius:8px; padding:16px; }
+  .vol h3 { font-size:13px; color:#8b949e; font-weight:400; }
+  .vol .big { font-size:26px; font-weight:700; margin:6px 0 10px; }
+  .bar { height:6px; background:#21262d; border-radius:3px; overflow:hidden; }
+  .bar i { display:block; height:100%; border-radius:3px; }
+  .vol p { font-size:11px; color:#484f58; margin-top:8px; }
+  .layout { display:grid; grid-template-columns:1.5fr 1fr; gap:16px; }
+  .panel { background:#161b22; border:1px solid #21262d; border-radius:8px; padding:16px 20px; }
+  .panel h2 { font-size:13px; color:#8b949e; font-weight:500; margin-bottom:14px; display:flex; justify-content:space-between; }
+  .panel h2 span { color:#1f6feb; cursor:pointer; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th { text-align:left; color:#484f58; font-weight:400; font-size:11px; padding:6px 4px; border-bottom:1px solid #21262d; }
+  td { padding:8px 4px; border-bottom:1px solid #161b22; }
+  tr:hover td { background:#1f6feb11; }
+  .size { text-align:right; font-variant-numeric:tabular-nums; }
+  .mini { width:120px; } .mini .bar { height:4px; }
+  .tag { font-size:10px; padding:2px 6px; border-radius:4px; background:#21262d; color:#8b949e; }
+  .donut-wrap { display:flex; align-items:center; gap:24px; }
+  .donut { width:150px; height:150px; border-radius:50%;
+    background:conic-gradient(#1f6feb 0 34%, #8b5cf6 34% 55%, #2ea043 55% 72%, #d29922 72% 86%, #f85149 86% 100%); }
+  .legend { font-size:12px; } .legend div { margin:8px 0; display:flex; align-items:center; gap:8px; }
+  .dot { width:10px; height:10px; border-radius:3px; display:inline-block; }
+  .legend b { margin-left:auto; font-variant-numeric:tabular-nums; }
+</style>
+</head>
+<body>
+<div class="side">
+  <div class="logo">◫ Diskana</div>
+  <div class="nav">
+    <a class="active">📊 总览</a><a>🗂 应用占用</a><a>📁 目录分析</a>
+    <a>📈 趋势</a><a>🧹 清理建议</a><a>⚙ 设置</a>
+  </div>
+  <div class="foot">v0.3.1 · 本地模式</div>
+</div>
+<main>
+  <h1>磁盘总览</h1>
+  <div class="vols">
+    <div class="vol"><h3>本地磁盘 (C:)</h3><div class="big">78%</div>
+      <div class="bar"><i style="width:78%;background:#1f6feb"></i></div><p>已用 390 GB / 共 500 GB</p></div>
+    <div class="vol"><h3>数据盘 (D:)</h3><div class="big">42%</div>
+      <div class="bar"><i style="width:42%;background:#2ea043"></i></div><p>已用 840 GB / 共 2 TB</p></div>
+    <div class="vol"><h3>游戏盘 (E:)</h3><div class="big">61%</div>
+      <div class="bar"><i style="width:61%;background:#d29922"></i></div><p>已用 610 GB / 共 1 TB</p></div>
+  </div>
+  <div class="layout">
+    <div class="panel">
+      <h2>占用最多的应用 <span>全部 →</span></h2>
+      <table>
+        <tr><th>应用</th><th>来源</th><th>大小</th><th>占比</th></tr>
+        <tr><td>Steam 游戏库</td><td><span class="tag">便携</span></td><td class="size">128.4 GB</td>
+          <td class="mini"><div class="bar"><i style="width:95%;background:#1f6feb"></i></div></td></tr>
+        <tr><td>微信 (WeChat)</td><td><span class="tag">注册表</span></td><td class="size">46.2 GB</td>
+          <td class="mini"><div class="bar"><i style="width:34%;background:#8b5cf6"></i></div></td></tr>
+        <tr><td>Visual Studio 2022</td><td><span class="tag">注册表</span></td><td class="size">31.8 GB</td>
+          <td class="mini"><div class="bar"><i style="width:24%;background:#2ea043"></i></div></td></tr>
+        <tr><td>Docker Desktop</td><td><span class="tag">注册表</span></td><td class="size">24.5 GB</td>
+          <td class="mini"><div class="bar"><i style="width:18%;background:#d29922"></i></div></td></tr>
+        <tr><td>QQ 音乐</td><td><span class="tag">启发式</span></td><td class="size">12.9 GB</td>
+          <td class="mini"><div class="bar"><i style="width:10%;background:#f85149"></i></div></td></tr>
+      </table>
+    </div>
+    <div class="panel">
+      <h2>C: 空间构成</h2>
+      <div class="donut-wrap">
+        <div class="donut"></div>
+        <div class="legend">
+          <div><span class="dot" style="background:#1f6feb"></span>应用程序 <b>132 GB</b></div>
+          <div><span class="dot" style="background:#8b5cf6"></span>用户数据 <b>86 GB</b></div>
+          <div><span class="dot" style="background:#2ea043"></span>系统 <b>52 GB</b></div>
+          <div><span class="dot" style="background:#d29922"></span>其他 <b>34 GB</b></div>
+          <div><span class="dot" style="background:#f85149"></span>不可访问 <b>6 GB</b></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</main>
+</body>
+</html>
