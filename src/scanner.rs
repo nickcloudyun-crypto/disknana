@@ -10,7 +10,7 @@
 
 use rayon::prelude::*;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -194,7 +194,13 @@ pub enum ScanMsg {
 }
 
 /// 扫描给定根目录（通常是某个盘的根），结果通过 channel 流式发送。
-pub fn scan(root: PathBuf, cancel: &AtomicBool, counter: &ScanCounter, tx: &mpsc::Sender<ScanMsg>) {
+pub fn scan(
+    root: PathBuf,
+    cancel: &AtomicBool,
+    counter: &ScanCounter,
+    tx: &mpsc::Sender<ScanMsg>,
+    excludes: &HashSet<String>,
+) {
     let mut root_raw = RawNode {
         name: root.to_string_lossy().into_owned(),
         path: root.clone(),
@@ -212,7 +218,7 @@ pub fn scan(root: PathBuf, cancel: &AtomicBool, counter: &ScanCounter, tx: &mpsc
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Some((p, size)) = classify(&entry) {
+                if let Some((p, size)) = classify(&entry, excludes) {
                     match size {
                         Some(size) => {
                             root_raw.size += size;
@@ -240,7 +246,7 @@ pub fn scan(root: PathBuf, cancel: &AtomicBool, counter: &ScanCounter, tx: &mpsc
 
     // 并行扫描子目录，完成一个发送一个
     subdirs.par_iter().for_each(|p| {
-        let raw = scan_dir(p, cancel, counter);
+        let raw = scan_dir(p, cancel, counter, excludes);
         let _ = tx.send(ScanMsg::Dir(raw));
     });
     let _ = tx.send(ScanMsg::Done);
@@ -253,10 +259,14 @@ pub(crate) fn should_skip(name: &str) -> bool {
 
 /// 判定条目类型：跳过/文件(返回大小)/目录(待递归)。
 /// 返回 `Some((path, None))` = 子目录，`Some((path, Some(size)))` = 文件。
-fn classify(entry: &fs::DirEntry) -> Option<(PathBuf, Option<u64>)> {
+fn classify(entry: &fs::DirEntry, excludes: &HashSet<String>) -> Option<(PathBuf, Option<u64>)> {
     let name = entry.file_name();
     let name = name.to_string_lossy();
     if should_skip(&name) {
+        return None;
+    }
+    // 用户配置的排除项（集合为空时不分配小写字符串）
+    if !excludes.is_empty() && excludes.contains(name.to_lowercase().as_str()) {
         return None;
     }
     let file_type = entry.file_type().ok()?;
@@ -297,7 +307,12 @@ pub fn append_tree(tree: &mut Tree, raw: RawNode, parent: usize) -> usize {
     id
 }
 
-fn scan_dir(path: &Path, cancel: &AtomicBool, counter: &ScanCounter) -> RawNode {
+fn scan_dir(
+    path: &Path,
+    cancel: &AtomicBool,
+    counter: &ScanCounter,
+    excludes: &HashSet<String>,
+) -> RawNode {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -325,7 +340,7 @@ fn scan_dir(path: &Path, cancel: &AtomicBool, counter: &ScanCounter) -> RawNode 
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if let Some((p, size)) = classify(&entry) {
+        if let Some((p, size)) = classify(&entry, excludes) {
             match size {
                 Some(size) => {
                     node.size += size;
@@ -349,7 +364,7 @@ fn scan_dir(path: &Path, cancel: &AtomicBool, counter: &ScanCounter) -> RawNode 
 
     let children: Vec<RawNode> = subdirs
         .par_iter()
-        .map(|p| scan_dir(p, cancel, counter))
+        .map(|p| scan_dir(p, cancel, counter, excludes))
         .collect();
     for child in &children {
         node.size += child.size;

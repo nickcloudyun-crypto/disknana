@@ -16,6 +16,8 @@ pub struct AppInfo {
     pub size: u64,
     pub files: u64,
     pub source: &'static str,
+    /// 置信度：高=注册表精确匹配；中=便携目录推断；低=AppData 启发式/未识别。
+    pub confidence: &'static str,
     /// 对应目录树节点（用于点击定位），仅注册表/便携应用有。
     pub node: Option<usize>,
 }
@@ -115,6 +117,7 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
                 size: n.size,
                 files: n.files,
                 source: "已安装",
+                confidence: "高",
                 node: Some(id),
             });
         }
@@ -135,6 +138,7 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
                     size: n.size,
                     files: n.files,
                     source: "便携应用",
+                    confidence: "中",
                     node: Some(child),
                 });
             }
@@ -180,6 +184,7 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
                     size: n.size,
                     files: n.files,
                     source: "AppData",
+                    confidence: "低",
                     node: Some(id),
                 });
             }
@@ -195,6 +200,7 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
             size: other_size,
             files: other_files,
             source: "AppData",
+            confidence: "低",
             node: None,
         });
     }

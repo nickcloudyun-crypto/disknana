@@ -8,6 +8,8 @@
 
 mod attribution;
 mod clean;
+mod cli;
+mod config;
 mod history;
 mod mft;
 mod model;
@@ -77,6 +79,11 @@ enum TreeKind {
 }
 
 fn main() -> eframe::Result<()> {
+    // 带参数时走 CLI 子命令（scan/report），否则启动图形界面
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        std::process::exit(cli::run(&args));
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
@@ -155,6 +162,8 @@ struct DisknanaApp {
     clean_items: Vec<clean::CleanItem>,
     /// 趋势对比（历史不足两次扫描时为 None）。
     trend: Option<history::Trend>,
+    /// 根目录总大小的时间序列（趋势折线图数据）：(unix 秒, 字节)。
+    trend_series: Vec<(u64, u64)>,
     /// 树图着色模式。
     color_mode: ColorMode,
     /// 按文件类型合成的二级树（类别 → 扩展名），数据来自 ext_stats。
@@ -163,6 +172,12 @@ struct DisknanaApp {
     type_selected: Option<usize>,
     /// 类型分布缓存：(类型树节点 id, [(目录树节点 id, 字节, 文件数)])。
     type_dist: Option<(usize, Vec<(usize, u64, u64)>)>,
+    /// 应用视图的搜索框。
+    app_filter: String,
+    /// 排除规则编辑框内容（每行一个目录/文件名）。
+    excludes_text: String,
+    /// 是否显示排除规则设置窗口。
+    show_excludes_win: bool,
     /// 树图布局缓存；扫描中限频重建，窗口尺寸变化防抖重建。
     paint_cache: Option<LayoutCache>,
 }
@@ -214,10 +229,14 @@ impl DisknanaApp {
             apps: Vec::new(),
             clean_items: Vec::new(),
             trend: None,
+            trend_series: Vec::new(),
             color_mode: ColorMode::TopDir,
             type_tree: None,
             type_selected: None,
             type_dist: None,
+            app_filter: String::new(),
+            excludes_text: config::load_excludes(),
+            show_excludes_win: false,
             paint_cache: None,
         };
         // 默认选中系统盘（通常为 C）。
@@ -243,11 +262,12 @@ impl DisknanaApp {
         self.scan_mode = if self.can_mft { "MFT 直读" } else { "目录遍历" };
         let cancel = self.cancel.clone();
         let counter = self.counter.clone();
+        let excludes = Arc::new(config::parse_excludes(&self.excludes_text));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             // 管理员权限下直读 MFT（秒级），否则回退到目录遍历
-            if !mft::scan(letter, &cancel, &counter, &tx) {
-                scanner::scan(root, &cancel, &counter, &tx);
+            if !mft::scan(letter, &cancel, &counter, &tx, &excludes) {
+                scanner::scan(root, &cancel, &counter, &tx, &excludes);
             }
         });
         self.scan_rx = Some(rx);
@@ -386,6 +406,7 @@ impl DisknanaApp {
             }
             history::append(letter, &entries);
             self.trend = history::load_trend(letter);
+            self.trend_series = history::load_series(letter);
         }
     }
 
@@ -541,25 +562,45 @@ impl DisknanaApp {
         }
     }
 
-    /// 应用归因视图。点击行 → 回到树图并在目录树中定位。
+    /// 应用归因视图：可搜索；点击名称 → 树图定位；已安装应用可跳转卸载面板。
     fn show_apps(&mut self, ui: &mut egui::Ui) {
         if self.apps.is_empty() {
             Self::empty_hint(ui, self.scanning);
             return;
         }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("搜索:");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.app_filter)
+                    .desired_width(200.0)
+                    .hint_text("应用名…"),
+            );
+        });
+        let filter = self.app_filter.to_lowercase();
         let mut goto: Option<usize> = None;
+        let mut open_loc: Option<usize> = None;
+        let mut uninstall = false;
         egui::ScrollArea::vertical()
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                egui::Grid::new("apps").num_columns(4).striped(true).show(ui, |ui| {
+                egui::Grid::new("apps").num_columns(6).striped(true).show(ui, |ui| {
                     ui.strong("应用");
                     ui.strong("来源");
+                    ui.strong("置信度");
                     ui.strong("占用");
                     ui.strong("文件数");
+                    ui.strong("操作");
                     ui.end_row();
-                    for app in &self.apps {
+                    for app in self
+                        .apps
+                        .iter()
+                        .filter(|a| {
+                            filter.is_empty() || a.name.to_lowercase().contains(&filter)
+                        })
+                    {
                         let resp = ui
-                            .selectable_label(false, ellipsize(&app.name, 44))
+                            .selectable_label(false, ellipsize(&app.name, 40))
                             .on_hover_text(&app.name);
                         if resp.clicked() {
                             goto = app.node;
@@ -569,13 +610,39 @@ impl DisknanaApp {
                                 .color(egui::Color32::GRAY)
                                 .size(11.5),
                         );
+                        let conf_color = match app.confidence {
+                            "高" => egui::Color32::from_rgb(0x2e, 0x7d, 0x32),
+                            "中" => egui::Color32::from_rgb(0xd0, 0x7c, 0x2e),
+                            _ => egui::Color32::GRAY,
+                        };
+                        ui.label(egui::RichText::new(app.confidence).color(conf_color));
                         ui.label(fmt_size(app.size));
                         ui.label(format!("{}", app.files));
+                        ui.horizontal(|ui| {
+                            if app.node.is_some() && ui.small_button("定位").clicked() {
+                                open_loc = app.node;
+                            }
+                            if app.source == "已安装"
+                                && ui
+                                    .small_button("卸载…")
+                                    .on_hover_text("打开系统「设置 → 应用 → 安装的应用」")
+                                    .clicked()
+                            {
+                                uninstall = true;
+                            }
+                        });
                         ui.end_row();
                     }
                 });
             });
-        if let Some(id) = goto {
+        if uninstall {
+            std::thread::spawn(|| {
+                let _ = std::process::Command::new("cmd")
+                    .args(["/c", "start", "", "ms-settings:appsfeatures"])
+                    .spawn();
+            });
+        }
+        if let Some(id) = open_loc.or(goto) {
             self.selected = Some(id);
             self.expand_to(id);
             self.reveal = Some(id);
@@ -658,12 +725,19 @@ impl DisknanaApp {
         }
     }
 
-    /// 趋势视图：对比最近两次扫描的一级目录变化。
+    /// 趋势视图：总大小折线图 + 最近两次扫描的一级目录变化表。
     fn show_trend(&mut self, ui: &mut egui::Ui) {
+        if self.trend_series.len() >= 2 {
+            ui.add_space(4.0);
+            draw_trend_chart(ui, &self.trend_series);
+            ui.add_space(6.0);
+        }
         let Some(trend) = &self.trend else {
-            ui.centered_and_justified(|ui| {
-                ui.label("需要至少两次扫描记录才能对比趋势，请再扫描一次。");
-            });
+            if self.trend_series.len() < 2 {
+                ui.centered_and_justified(|ui| {
+                    ui.label("需要至少两次扫描记录才能对比趋势，请再扫描一次。");
+                });
+            }
             return;
         };
         egui::ScrollArea::vertical()
@@ -892,12 +966,13 @@ impl DisknanaApp {
                 "filetypes"
             }
             View::Apps => {
-                out.push_str("应用,来源,占用(字节),占用,文件数\n");
+                out.push_str("应用,来源,置信度,占用(字节),占用,文件数\n");
                 for app in &self.apps {
                     out.push_str(&format!(
-                        "{},{},{},{},{}\n",
+                        "{},{},{},{},{},{}\n",
                         csv_field(&app.name),
                         app.source,
+                        app.confidence,
                         app.size,
                         fmt_size(app.size),
                         app.files
@@ -1099,6 +1174,13 @@ impl eframe::App for DisknanaApp {
                             }
                         }
                     }
+                    if ui
+                        .button("⚙ 排除项")
+                        .on_hover_text("配置扫描时跳过的目录/文件名")
+                        .clicked()
+                    {
+                        self.show_excludes_win = true;
+                    }
                     ui.label(
                         egui::RichText::new("拖拽悬浮查看 · 双击下钻 · 单击选中")
                             .color(egui::Color32::GRAY)
@@ -1108,6 +1190,48 @@ impl eframe::App for DisknanaApp {
             });
             ui.add_space(4.0);
         });
+
+        // ── 排除规则设置窗口 ─────────────────────────────────────
+        if self.show_excludes_win {
+            let mut open = true;
+            egui::Window::new("扫描排除项")
+                .open(&mut open)
+                .resizable(true)
+                .default_size([380.0, 280.0])
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "每行一个目录/文件名（不区分大小写），扫描时跳过；# 开头为注释。",
+                        )
+                        .color(egui::Color32::GRAY)
+                        .size(11.5),
+                    );
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.excludes_text)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(10)
+                                .code_editor(),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            self.status_msg = match config::save_excludes(&self.excludes_text) {
+                                Ok(()) => "排除项已保存，下次扫描生效".to_owned(),
+                                Err(e) => format!("保存失败：{e}"),
+                            };
+                        }
+                        if ui.button("保存并重新扫描").clicked()
+                            && config::save_excludes(&self.excludes_text).is_ok()
+                        {
+                            self.start_scan();
+                        }
+                    });
+                });
+            if !open {
+                self.show_excludes_win = false;
+            }
+        }
 
         // ── 底部状态栏 ──────────────────────────────────────────
         egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
@@ -1477,6 +1601,110 @@ fn ellipsize(name: &str, max_chars: usize) -> String {
     } else {
         let head: String = name.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{head}…")
+    }
+}
+
+/// 趋势折线图：根目录总大小随时间变化（纯 painter 绘制，无图表依赖）。
+fn draw_trend_chart(ui: &mut egui::Ui, series: &[(u64, u64)]) {
+    let (rect, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 140.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(200)),
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink2(egui::vec2(10.0, 18.0));
+
+    let t0 = series.first().unwrap().0;
+    let t1 = series.last().unwrap().0;
+    let (mut smin, mut smax) = (u64::MAX, 0u64);
+    for &(_, s) in series {
+        smin = smin.min(s);
+        smax = smax.max(s);
+    }
+    let t_range = (t1 - t0).max(1) as f32;
+    let s_range = (smax - smin).max(1) as f32;
+
+    let blue = egui::Color32::from_rgb(0x56, 0x9c, 0xd6);
+    let pts: Vec<egui::Pos2> = series
+        .iter()
+        .map(|&(t, s)| {
+            egui::pos2(
+                inner.left() + (t - t0) as f32 / t_range * inner.width(),
+                inner.bottom() - (s - smin) as f32 / s_range * inner.height(),
+            )
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(2.0_f32, blue)));
+    for p in &pts {
+        painter.circle_filled(*p, 3.0, blue);
+    }
+
+    // 轴标签：上限/下限/时间范围
+    let gray = egui::Color32::GRAY;
+    let font = egui::FontId::proportional(10.5);
+    painter.text(
+        rect.left_top() + egui::vec2(6.0, 3.0),
+        egui::Align2::LEFT_TOP,
+        fmt_size(smax),
+        font.clone(),
+        gray,
+    );
+    painter.text(
+        rect.left_bottom() + egui::vec2(6.0, -3.0),
+        egui::Align2::LEFT_BOTTOM,
+        fmt_size(smin),
+        font.clone(),
+        gray,
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    painter.text(
+        rect.right_top() + egui::vec2(-6.0, 3.0),
+        egui::Align2::RIGHT_TOP,
+        format!(
+            "{} → {}",
+            history::age_text(now.saturating_sub(t0)),
+            history::age_text(now.saturating_sub(t1))
+        ),
+        font.clone(),
+        gray,
+    );
+
+    // 悬浮：高亮最近的数据点并标注数值
+    if let Some(pos) = resp.hover_pos() {
+        if let Some((i, p)) = pts
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (a.x - pos.x)
+                    .abs()
+                    .partial_cmp(&(b.x - pos.x).abs())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            painter.circle_filled(*p, 5.0, egui::Color32::from_rgb(0xd1, 0x69, 0x69));
+            let label = format!(
+                "{} · {}",
+                fmt_size(series[i].1),
+                history::age_text(now.saturating_sub(series[i].0))
+            );
+            let label_pos = egui::pos2(
+                (p.x + 8.0).min(rect.right() - 110.0),
+                (p.y - 20.0).max(rect.top() + 4.0),
+            );
+            painter.text(
+                label_pos,
+                egui::Align2::LEFT_TOP,
+                label,
+                egui::FontId::proportional(11.0),
+                ui.visuals().strong_text_color(),
+            );
+        }
     }
 }
 

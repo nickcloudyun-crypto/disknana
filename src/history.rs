@@ -125,6 +125,29 @@ fn parse_line(line: &str) -> Option<(u64, char, String, u64)> {
     Some((ts, drive, path, size))
 }
 
+/// 读取某盘每次扫描的根目录总大小序列（按时间升序），用于趋势折线图。
+pub fn load_series(drive: char) -> Vec<(u64, u64)> {
+    let Some(file) = history_file() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Vec::new();
+    };
+    let drive = drive.to_ascii_uppercase();
+    let root_key = format!("{}:", drive);
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for line in text.lines() {
+        let Some((ts, d, path, size)) = parse_line(line) else {
+            continue;
+        };
+        if d == drive && path.trim_end_matches('\\') == root_key {
+            runs.push((ts, size));
+        }
+    }
+    runs.sort_by_key(|(ts, _)| *ts);
+    runs
+}
+
 /// “x 前”的人类可读时长。
 pub fn age_text(secs: u64) -> String {
     if secs < 3600 {

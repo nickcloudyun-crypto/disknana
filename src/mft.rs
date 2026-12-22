@@ -258,8 +258,9 @@ pub fn scan(
     cancel: &AtomicBool,
     counter: &ScanCounter,
     tx: &mpsc::Sender<ScanMsg>,
+    excludes: &std::collections::HashSet<String>,
 ) -> bool {
-    scan_inner(letter, cancel, counter, tx).is_ok()
+    scan_inner(letter, cancel, counter, tx, excludes).is_ok()
 }
 
 fn scan_inner(
@@ -267,6 +268,7 @@ fn scan_inner(
     cancel: &AtomicBool,
     counter: &ScanCounter,
     tx: &mpsc::Sender<ScanMsg>,
+    excludes: &std::collections::HashSet<String>,
 ) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -458,7 +460,7 @@ fn scan_inner(
 
     // 5. 从根记录递归构建 RawNode 树（跳过系统目录），流式发送一级子树
     let root_path = PathBuf::from(format!("{}:\\", letter));
-    let root_raw = build_tree(ROOT_RECORD, &dirs, &children_of, &ext_by_dir, &root_path);
+    let root_raw = build_tree(ROOT_RECORD, &dirs, &children_of, &ext_by_dir, excludes, &root_path);
     let _ = tx.send(ScanMsg::Root(RawNode {
         name: root_raw.name,
         path: root_raw.path,
@@ -525,6 +527,7 @@ fn build_tree(
     dirs: &HashMap<u64, DirEntry>,
     children_of: &HashMap<u64, Vec<u64>>,
     ext_by_dir: &HashMap<u64, Vec<(u32, u64, u64)>>,
+    excludes: &std::collections::HashSet<String>,
     path: &std::path::Path,
 ) -> RawNode {
     let entry = dirs.get(&rec_num);
@@ -544,11 +547,16 @@ fn build_tree(
             if crate::scanner::should_skip(child_name) {
                 continue;
             }
+            // 用户配置的排除项
+            if !excludes.is_empty() && excludes.contains(child_name.to_lowercase().as_str()) {
+                continue;
+            }
             let child = build_tree(
                 child_num,
                 dirs,
                 children_of,
                 ext_by_dir,
+                excludes,
                 &path.join(child_name),
             );
             node.size += child.size;
