@@ -335,7 +335,7 @@ fn scan_inner(
     let runs = mft_data_runs(&rec0).ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidData, "无法解析 $MFT 运行表")
     })?;
-    let _mft_bytes: u64 = runs.iter().map(|(_, len)| len * info.bytes_per_cluster).sum();
+    let mft_bytes: u64 = runs.iter().map(|(_, len)| len * info.bytes_per_cluster).sum();
 
     // 3. 流式读取 MFT 记录：目录入表，文件大小/数量直接累加到父目录
     //    （文件可能先于其父目录出现，暂存到 pending，最后补记）。
@@ -356,6 +356,8 @@ fn scan_inner(
     let mut rec_index: u64 = 0;
     let mut file_count: u64 = 0;
     let mut total_bytes: u64 = 0;
+    // 已扫描的 MFT 字节数（跨 run 累计），用于进度百分比
+    let mut scanned_bytes: u64 = 0;
     for &(lcn, len) in &runs {
         let run_bytes = len * info.bytes_per_cluster;
         let run_start = lcn * info.bytes_per_cluster as i64;
@@ -430,6 +432,15 @@ fn scan_inner(
                 rec_index += 1;
             }
             done += want as u64;
+            scanned_bytes += want as u64;
+            // 增量刷新进度计数器（UI 每 100ms 读取）
+            counter.files.store(file_count, Ordering::Relaxed);
+            counter.bytes.store(total_bytes, Ordering::Relaxed);
+            counter.dirs.store(dirs.len() as u64, Ordering::Relaxed);
+            counter.progress.store(
+                (scanned_bytes.saturating_mul(1000) / mft_bytes.max(1)).min(1000),
+                Ordering::Relaxed,
+            );
         }
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -438,6 +449,7 @@ fn scan_inner(
     counter.files.store(file_count, Ordering::Relaxed);
     counter.bytes.store(total_bytes, Ordering::Relaxed);
     counter.dirs.store(dirs.len() as u64, Ordering::Relaxed);
+    counter.progress.store(1000, Ordering::Relaxed);
 
     // 大文件候选解析出完整路径后并入全局榜；扩展名统计一并合并
     let resolved: Vec<(u64, PathBuf)> = local_top

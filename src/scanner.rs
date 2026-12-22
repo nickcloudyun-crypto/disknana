@@ -38,6 +38,8 @@ pub struct ScanCounter {
     pub bytes: AtomicU64,
     pub dirs: AtomicU64,
     pub inaccessible: AtomicU64,
+    /// 扫描进度千分数（0–1000）；仅 MFT 模式可知总量并更新，walker 模式恒为 0。
+    pub progress: AtomicU64,
     /// 大文件榜：最小堆（堆顶为榜内最小文件），容量 TOP_FILES_N。
     pub top_files: Mutex<BinaryHeap<Reverse<(u64, PathBuf)>>>,
     /// 榜内最小文件大小：低于它的文件无锁直接拒绝，避免每文件分配 PathBuf。

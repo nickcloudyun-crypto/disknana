@@ -401,11 +401,18 @@ impl DisknanaApp {
             self.snapshot_stats();
         } else {
             self.scan_rx = Some(rx);
+            let pct = self.counter.progress.load(Ordering::Relaxed);
+            let pct_txt = if pct > 0 {
+                format!("，{}%", pct / 10)
+            } else {
+                String::new()
+            };
             self.status_msg = format!(
-                "正在扫描 {}: … {} 个文件，{}",
+                "正在扫描 {}: … {} 个文件，{}{}",
                 self.drives[self.drive_idx].letter,
                 self.counter.files.load(Ordering::Relaxed),
                 fmt_size(self.counter.bytes.load(Ordering::Relaxed)),
+                pct_txt,
             );
         }
     }
