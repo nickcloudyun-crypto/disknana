@@ -258,9 +258,9 @@ pub fn scan(
     let _ = tx.send(ScanMsg::Done);
 }
 
-/// 目录/文件是否应跳过（供 MFT 扫描复用）。
+/// 目录/文件是否应跳过（供 MFT 扫描复用）。大小写不敏感（$Recycle.Bin 等实际名字大小写不一）。
 pub(crate) fn should_skip(name: &str) -> bool {
-    SKIP_NAMES.contains(&name)
+    SKIP_NAMES.iter().any(|s| s.eq_ignore_ascii_case(name))
 }
 
 /// 判定条目类型：跳过/文件(返回大小)/目录(待递归)。

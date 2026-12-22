@@ -8,6 +8,7 @@ description = "Windows 磁盘占用分析工具（树图可视化）"
 blake3 = "1"
 eframe = "0.31"
 rayon = "1"
+trash = "3"
 winreg = "0.52"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
@@ -20,6 +21,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[profile.dev.package.blake3]
+# debug 构建下哈希也要 SIMD 优化（查重速度差 5-10 倍）
+opt-level = 3
 
 [profile.release]
 opt-level = 2

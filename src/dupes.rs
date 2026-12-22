@@ -31,7 +31,7 @@ impl DupGroup {
 /// 查重进度（UI 每帧读取）。
 #[derive(Default)]
 pub struct DupProgress {
-    /// 0=枚举文件 1=哈希 2=完成/取消
+    /// 0=枚举文件 1=抽样预筛 2=全量哈希 3=完成/取消
     pub stage: AtomicU64,
     /// 候选文件数（≥ MIN_SIZE 且大小有重复）。
     pub candidates: AtomicU64,
@@ -73,8 +73,39 @@ pub fn find(
     prog.candidates.store(candidates.len() as u64, Ordering::Relaxed);
     prog.total_bytes.store(total, Ordering::Relaxed);
 
-    // 3. 并行哈希
-    let hashed: Vec<(PathBuf, u64, Option<[u8; 32]>)> = candidates
+    // 3. 抽样预筛：只哈希文件头尾各 64KB。抽样不同的文件不可能完全相同，
+    //    直接排除，避免对几十 GB 候选做全量读取（IO 是瓶颈）。
+    let sampled: Vec<(PathBuf, u64, Option<[u8; 32]>)> = candidates
+        .par_iter()
+        .map(|(path, size)| {
+            if cancel.load(Ordering::Relaxed) {
+                return (path.clone(), *size, None);
+            }
+            let h = sample_hash(path, *size);
+            (path.clone(), *size, h)
+        })
+        .collect();
+    let mut by_sample: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
+    for (path, size, h) in sampled {
+        if let Some(h) = h {
+            by_sample.entry((size, h)).or_default().push(path);
+        }
+    }
+    // 抽样相同的才需要全量哈希
+    let full_candidates: Vec<(PathBuf, u64)> = by_sample
+        .into_iter()
+        .filter(|(_, paths)| paths.len() > 1)
+        .flat_map(|((size, _), paths)| paths.into_iter().map(move |p| (p, size)))
+        .collect();
+    let full_total: u64 = full_candidates.iter().map(|(_, s)| *s).sum();
+    prog.stage.store(2, Ordering::Relaxed);
+    prog.candidates
+        .store(full_candidates.len() as u64, Ordering::Relaxed);
+    prog.hashed_bytes.store(0, Ordering::Relaxed);
+    prog.total_bytes.store(full_total, Ordering::Relaxed);
+
+    // 4. 并行全量哈希（仅抽样碰撞的少数文件）
+    let hashed: Vec<(PathBuf, u64, Option<[u8; 32]>)> = full_candidates
         .par_iter()
         .map(|(path, size)| {
             if cancel.load(Ordering::Relaxed) {
@@ -86,7 +117,7 @@ pub fn find(
         })
         .collect();
 
-    // 4. 按 (大小, 哈希) 聚合
+    // 5. 按 (大小, 哈希) 聚合
     let mut by_hash: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
     for (path, size, hash) in hashed {
         if let Some(h) = hash {
@@ -107,7 +138,7 @@ pub fn find(
         .collect();
     groups.sort_by_key(|g| std::cmp::Reverse(g.wasted()));
 
-    prog.stage.store(2, Ordering::Relaxed);
+    prog.stage.store(3, Ordering::Relaxed);
     let _ = tx.send(DupMsg::Done(groups));
 }
 
@@ -162,6 +193,27 @@ fn collect_dir(
     files
 }
 
+/// 抽样哈希：文件头 64KB + 尾 64KB（小文件整体哈希）。
+/// 抽样不同则内容必不相同，可作为全量哈希前的廉价预筛。
+fn sample_hash(path: &Path, size: u64) -> Option<[u8; 32]> {
+    use std::io::{Seek, SeekFrom};
+    const SAMPLE: u64 = 64 * 1024;
+
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut h = blake3::Hasher::new();
+    let head = SAMPLE.min(size) as usize;
+    let mut buf = vec![0u8; head];
+    f.read_exact(&mut buf).ok()?; // 扫描间隙文件被改动 → 放弃该文件
+    h.update(&buf);
+    if size > SAMPLE {
+        f.seek(SeekFrom::Start(size - SAMPLE)).ok()?;
+        let mut tail = vec![0u8; SAMPLE as usize];
+        f.read_exact(&mut tail).ok()?;
+        h.update(&tail);
+    }
+    Some(h.finalize().into())
+}
+
 /// blake3 全量哈希（1MB 缓冲）。
 fn hash_file(path: &Path) -> Option<[u8; 32]> {
     let mut f = std::fs::File::open(path).ok()?;
@@ -175,4 +227,82 @@ fn hash_file(path: &Path) -> Option<[u8; 32]> {
         h.update(&buf[..n]);
     }
     Some(h.finalize().into())
+}
+
+/// 删除风险分级（按路径推断）。
+/// 内容相同的文件不等于可互换：程序按自身目录加载 DLL/资源，
+/// 删除程序目录里的"重复"文件会破坏对应应用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Risk {
+    /// 用户数据（下载/文档/媒体等），删除相对安全
+    Low,
+    /// 应用数据与缓存（AppData、工具缓存）：删了可能被重建或重装
+    Medium,
+    /// 系统/程序目录：不建议删除
+    High,
+}
+
+/// 判断单个路径的删除风险。
+pub fn risk_of(path: &Path) -> Risk {
+    let s = path.to_string_lossy().to_lowercase();
+    // 系统目录 / 程序安装目录 / 包管理器内容目录
+    const HIGH: &[&str] = &[
+        ":\\windows\\",   // 含 WinSxS / Installer / SystemApps
+        ":\\program files", // 同时覆盖 Program Files (x86)
+        ":\\programdata\\",
+        "\\windowsapps\\",
+        "\\steamapps\\",
+        "\\node_modules\\",
+        "\\.git\\",
+        "\\appdata\\local\\programs\\",
+    ];
+    // 应用数据 / 开发工具缓存：删除后一般会被重建或重装
+    const MEDIUM: &[&str] = &[
+        "\\appdata\\",
+        "\\.codex\\",
+        "\\.docker\\",
+        "\\.cargo\\",
+        "\\.rustup\\",
+        "\\.npm\\",
+        "\\.pnpm-store\\",
+        "\\.cache\\",
+        "\\cache\\",
+    ];
+    if HIGH.iter().any(|p| s.contains(p)) {
+        Risk::High
+    } else if MEDIUM.iter().any(|p| s.contains(p)) {
+        Risk::Medium
+    } else {
+        Risk::Low
+    }
+}
+
+/// 组风险 = 成员中的最高风险（组内任何一份动不得，整组就不建议动）。
+pub fn group_risk(g: &DupGroup) -> Risk {
+    g.paths.iter().map(|p| risk_of(p)).max().unwrap_or(Risk::Low)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn risk_classification() {
+        assert_eq!(
+            risk_of(Path::new("C:\\Windows\\WinSxS\\abc.dll")),
+            Risk::High
+        );
+        assert_eq!(
+            risk_of(Path::new("C:\\Program Files (x86)\\Steam\\steamapps\\a.dll")),
+            Risk::High
+        );
+        assert_eq!(
+            risk_of(Path::new("C:\\Users\\x\\AppData\\Local\\npm\\b.exe")),
+            Risk::Medium
+        );
+        assert_eq!(
+            risk_of(Path::new("D:\\Downloads\\setup.exe")),
+            Risk::Low
+        );
+    }
 }

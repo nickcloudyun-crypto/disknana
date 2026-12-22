@@ -7,8 +7,12 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub fn excludes_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(|p| PathBuf::from(p).join("Disknana").join("excludes.txt"))
+    data_dir().map(|d| d.join("excludes.txt"))
+}
+
+/// 应用数据目录（%LOCALAPPDATA%\Disknana）。
+pub fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Disknana"))
 }
 
 /// 读取排除规则原文（文件不存在时返回带注释的模板）。

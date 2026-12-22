@@ -201,16 +201,24 @@ struct DisknanaApp {
     dup_progress: Arc<dupes::DupProgress>,
     dup_rx: Option<mpsc::Receiver<dupes::DupMsg>>,
     dup_groups: Vec<dupes::DupGroup>,
+    /// 待确认删除的重复文件列表（弹确认窗）。
+    dup_confirm: Option<Vec<PathBuf>>,
+    /// 查重列表只显示可清理组（隐藏系统/程序目录的重复组）。
+    dup_safe_only: bool,
     /// 应用图标纹理缓存：图标路径 → 加载结果（None = 提取失败，不再重试）。
     icon_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    /// 应用主程序 exe 探测缓存：树节点 id → exe 路径（供无 DisplayIcon 的应用提取图标）。
+    app_exe_cache: HashMap<usize, Option<PathBuf>>,
     /// 深色模式（启动时读 theme.txt，切换时写回）。
     dark_mode: bool,
     /// 文件系统监听器（删除即时移除，其余变动防抖重扫）。
     watcher: Option<watch::Watcher>,
     /// 路径键 → 节点 id（供监听事件增量移除定位），扫描完成时重建。
     by_path: HashMap<String, usize>,
-    /// 最近一次"需要重扫"的文件变动时间（防抖用）。
-    fs_dirty_since: Option<Instant>,
+    /// 检测到文件变动（新增/改名等）：状态栏提示手动刷新，不自动重扫。
+    fs_changed: bool,
+    /// 应用自己写出的文件（历史/导出），其监听事件要忽略，避免自我触发。
+    self_writes: Vec<PathBuf>,
     /// 树图布局缓存；扫描中限频重建，窗口尺寸变化防抖重建。
     paint_cache: Option<LayoutCache>,
 }
@@ -280,11 +288,15 @@ impl DisknanaApp {
             dup_progress: Arc::new(dupes::DupProgress::default()),
             dup_rx: None,
             dup_groups: Vec::new(),
+            dup_confirm: None,
+            dup_safe_only: true,
             icon_textures: HashMap::new(),
+            app_exe_cache: HashMap::new(),
             dark_mode: config::load_theme().unwrap_or(false),
             watcher: None,
             by_path: HashMap::new(),
-            fs_dirty_since: None,
+            fs_changed: false,
+            self_writes: config::data_dir().into_iter().collect(),
             paint_cache: None,
         };
         // 默认选中系统盘（通常为 C）。
@@ -311,7 +323,8 @@ impl DisknanaApp {
             None => self.watcher = Some(watch::Watcher::new(root.clone())),
         }
         self.by_path.clear();
-        self.fs_dirty_since = None;
+        self.fs_changed = false;
+        self.app_exe_cache.clear(); // 节点 id 重扫后失效
         let letter = self.drives[self.drive_idx].letter;
         self.can_mft = mft::can_open_volume(letter);
         self.scan_mode = if self.can_mft { "MFT 直读" } else { "目录遍历" };
@@ -417,12 +430,17 @@ impl DisknanaApp {
         }
     }
 
-    /// 处理文件系统监听事件：目录删除即时从树上摘除；其余变动防抖后自动重扫。
+    /// 处理文件系统监听事件：目录删除即时从树上摘除；新增/改名只置"有变动"标记，
+    /// 由用户在状态栏点击刷新（自动重扫会清空展开状态，打断查看）。
     fn poll_watch(&mut self) {
         let mut removed: Vec<PathBuf> = Vec::new();
         let mut changed = false;
         if let Some(w) = &self.watcher {
             while let Some(ev) = w.try_recv() {
+                // 忽略应用自己写出的文件（历史记录 / 导出 CSV），避免自我触发
+                if self.self_writes.iter().any(|p| ev.path.starts_with(p)) {
+                    continue;
+                }
                 match ev.action {
                     watch::WatchAction::Removed => removed.push(ev.path),
                     watch::WatchAction::Changed => changed = true,
@@ -431,28 +449,13 @@ impl DisknanaApp {
         }
         if !removed.is_empty() {
             if self.scanning {
-                changed = true; // 扫描中无法安全增量移除，退化为重扫
+                changed = true; // 扫描中无法安全增量移除，转为提示刷新
             } else {
                 self.prune_removed(&removed);
             }
         }
-        if changed {
-            self.fs_dirty_since = Some(Instant::now());
-        }
-        // 防抖：静默 2s 且距上次扫描开始 ≥15s 才自动重扫（避免下载等持续写入时反复扫）
-        if let Some(t) = self.fs_dirty_since {
-            let cooldown = self
-                .scan_started
-                .map(|s| s.elapsed() > std::time::Duration::from_secs(15))
-                .unwrap_or(true);
-            if !self.scanning
-                && t.elapsed() > std::time::Duration::from_secs(2)
-                && cooldown
-            {
-                self.fs_dirty_since = None;
-                self.start_scan();
-                self.status_msg = "检测到文件变动，已自动刷新".to_owned();
-            }
+        if changed && !self.scanning {
+            self.fs_changed = true;
         }
     }
 
@@ -595,15 +598,24 @@ impl DisknanaApp {
     }
 
     /// 在资源管理器中定位文件（/select）或打开目录。
+    /// 在资源管理器中显示路径；无权限/已不存在的目录回退为 /select（打开父目录并选中），
+    /// 避免 explorer 直接弹"位置不可用"错误框。
     fn reveal_in_explorer(path: &Path, is_file: bool) {
         let p = path.to_path_buf();
         std::thread::spawn(move || {
-            if is_file {
+            let accessible = is_file || std::fs::read_dir(&p).is_ok();
+            if accessible {
+                if is_file {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(format!("/select,{}", p.to_string_lossy()))
+                        .spawn();
+                } else {
+                    let _ = std::process::Command::new("explorer.exe").arg(&p).spawn();
+                }
+            } else {
                 let _ = std::process::Command::new("explorer.exe")
                     .arg(format!("/select,{}", p.to_string_lossy()))
                     .spawn();
-            } else {
-                let _ = std::process::Command::new("explorer.exe").arg(&p).spawn();
             }
         });
     }
@@ -737,6 +749,19 @@ impl DisknanaApp {
         }
     }
 
+    /// 应用主程序 exe 探测（带缓存）：注册表没有 DisplayIcon 时，从安装目录找 exe 提取图标。
+    fn app_exe_path(&mut self, node: usize, name: &str) -> Option<PathBuf> {
+        if let Some(p) = self.app_exe_cache.get(&node) {
+            return p.clone();
+        }
+        let p = self
+            .tree
+            .as_ref()
+            .and_then(|t| attribution::find_app_icon_exe(&t.node(node).path, name));
+        self.app_exe_cache.insert(node, p.clone());
+        p
+    }
+
     /// 应用归因视图：可搜索；点击名称 → 树图定位；已安装应用可跳转卸载面板。
     fn show_apps(&mut self, ui: &mut egui::Ui) {
         if self.apps.is_empty() {
@@ -753,20 +778,32 @@ impl DisknanaApp {
             );
         });
         let filter = self.app_filter.to_lowercase();
-        // 惰性提取应用图标（每路径只做一次，结果缓存；失败记 None 不再重试）
-        let icon_paths: Vec<PathBuf> = self
+        // 解析每个应用的图标来源：注册表 DisplayIcon 优先；
+        // 便携/商店应用从安装目录探测主程序 exe（按节点缓存，只探测一次）。
+        let jobs: Vec<(Option<PathBuf>, Option<usize>, String, String)> = self
             .apps
             .iter()
-            .filter_map(|a| a.icon_path.clone())
+            .map(|a| (a.icon_path.clone(), a.node, a.name.clone(), a.source.to_owned()))
             .collect();
-        for p in icon_paths {
-            if !self.icon_textures.contains_key(&p) {
-                let tex = icon::extract_icon_rgba(&p).map(|img| {
-                    ui.ctx()
-                        .load_texture("app-icon", img, egui::TextureOptions::LINEAR)
-                });
-                self.icon_textures.insert(p, tex);
+        let mut resolved: Vec<Option<PathBuf>> = Vec::with_capacity(jobs.len());
+        for (icon, node, name, source) in jobs {
+            let p = match icon {
+                Some(p) => Some(p),
+                // AppData 数据目录里没有 exe，探测白费
+                None if source == "AppData" => None,
+                None => node.and_then(|id| self.app_exe_path(id, &name)),
+            };
+            // 惰性提取图标纹理（每路径只做一次，失败记 None 不再重试）
+            if let Some(p) = &p {
+                if !self.icon_textures.contains_key(p) {
+                    let tex = icon::extract_icon_rgba(p).map(|img| {
+                        ui.ctx()
+                            .load_texture("app-icon", img, egui::TextureOptions::LINEAR)
+                    });
+                    self.icon_textures.insert(p.clone(), tex);
+                }
             }
+            resolved.push(p);
         }
         let mut goto: Option<usize> = None;
         let mut open_loc: Option<usize> = None;
@@ -782,18 +819,21 @@ impl DisknanaApp {
                     ui.strong("文件数");
                     ui.strong("操作");
                     ui.end_row();
-                    for app in self
+                    for (idx, app) in self
                         .apps
                         .iter()
-                        .filter(|a| {
+                        .enumerate()
+                        .filter(|(_, a)| {
                             filter.is_empty() || a.name.to_lowercase().contains(&filter)
                         })
                     {
                         let resp = ui
                             .horizontal(|ui| {
-                                match app.icon_path.as_ref().and_then(|p| {
-                                    self.icon_textures.get(p).and_then(|t| t.as_ref())
-                                }) {
+                                match resolved[idx]
+                                    .as_ref()
+                                    .and_then(|p| self.icon_textures.get(p))
+                                    .and_then(|t| t.as_ref())
+                                {
                                     Some(tex) => {
                                         ui.image((tex.id(), egui::vec2(16.0, 16.0)));
                                     }
@@ -1014,7 +1054,7 @@ impl DisknanaApp {
         ui.label(egui::RichText::new(format!("「{}」分布", title)).strong());
         ui.label(
             egui::RichText::new(format!(
-                "共 {} · 分布在 {} 个目录（点击行跳转目录树）",
+                "共 {} · 分布在 {} 个目录（单击选中 · 右键跳转/打开）",
                 fmt_size(total),
                 rows.len()
             ))
@@ -1023,7 +1063,7 @@ impl DisknanaApp {
         );
         ui.separator();
 
-        let mut goto: Option<usize> = None;
+        let mut sel_row: Option<usize> = None;
         egui::ScrollArea::both()
             .auto_shrink([false; 2])
             .show(ui, |ui| {
@@ -1032,11 +1072,29 @@ impl DisknanaApp {
                     let path_str = n.path.to_string_lossy();
                     ui.horizontal(|ui| {
                         let resp = ui
-                            .selectable_label(false, ellipsize(&path_str, 34))
+                            .selectable_label(
+                                self.selected == Some(dir_id),
+                                ellipsize(&path_str, 34),
+                            )
                             .on_hover_text(path_str.as_ref());
                         if resp.clicked() {
-                            goto = Some(dir_id);
+                            sel_row = Some(dir_id);
                         }
+                        // 右键：跳转目录树 / 打开位置 / 复制路径
+                        resp.context_menu(|ui| {
+                            if ui.button("🌲 跳转到目录树").clicked() {
+                                goto_request(ui, dir_id);
+                                ui.close_menu();
+                            }
+                            if ui.button("📂 打开所在位置").clicked() {
+                                Self::reveal_in_explorer(&n.path, false);
+                                ui.close_menu();
+                            }
+                            if ui.button("📋 复制路径").clicked() {
+                                ui.ctx().copy_text(path_str.clone().into_owned());
+                                ui.close_menu();
+                            }
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new(fmt_size(bytes))
@@ -1053,9 +1111,8 @@ impl DisknanaApp {
                 }
             });
 
-        // 点击行 → 切回目录树并定位
-        if let Some(id) = goto {
-            self.color_mode = ColorMode::TopDir;
+        // 单击：仅选中（状态栏显示路径，切回目录树时已展开定位），不离开分布面板
+        if let Some(id) = sel_row {
             self.selected = Some(id);
             self.expand_to(id);
             self.reveal = Some(id);
@@ -1159,6 +1216,11 @@ impl DisknanaApp {
                 let stage = self.dup_progress.stage.load(Ordering::Relaxed);
                 if stage == 0 {
                     ui.label("正在枚举文件…");
+                } else if stage == 1 {
+                    ui.label(format!(
+                        "抽样预筛中（{} 个候选文件）…",
+                        self.dup_progress.candidates.load(Ordering::Relaxed)
+                    ));
                 } else {
                     let hashed = self.dup_progress.hashed_bytes.load(Ordering::Relaxed);
                     let total = self.dup_progress.total_bytes.load(Ordering::Relaxed);
@@ -1171,10 +1233,10 @@ impl DisknanaApp {
                     ui.add(
                         egui::ProgressBar::new(frac)
                             .desired_width(240.0)
-                            .text(format!("哈希中 {} / {}", fmt_size(hashed), fmt_size(total))),
+                            .text(format!("全量哈希 {} / {}", fmt_size(hashed), fmt_size(total))),
                     );
                     ui.label(
-                        egui::RichText::new(format!("{} 个候选文件", candidates))
+                        egui::RichText::new(format!("{} 个抽样相同，需全量确认", candidates))
                             .color(egui::Color32::GRAY)
                             .size(11.0),
                     );
@@ -1206,35 +1268,100 @@ impl DisknanaApp {
             }
             return;
         }
-        let total_wasted: u64 = self.dup_groups.iter().map(|g| g.wasted()).sum();
-        ui.label(
-            egui::RichText::new(format!(
-                "{} 组重复，共可释放 {}",
-                self.dup_groups.len(),
-                fmt_size(total_wasted)
-            ))
-            .strong(),
-        );
+        // 按风险分级：组风险 = 成员最高风险（任何一份在系统/程序目录，整组不建议动）
+        let risks: Vec<dupes::Risk> = self.dup_groups.iter().map(dupes::group_risk).collect();
+        let safe_idx: Vec<usize> = risks
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| **r != dupes::Risk::High)
+            .map(|(i, _)| i)
+            .collect();
+        let safe_wasted: u64 = safe_idx
+            .iter()
+            .map(|&i| self.dup_groups[i].wasted())
+            .sum();
+        let hidden = self.dup_groups.len() - safe_idx.len();
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!(
+                    "可清理 {} 组 · 可释放 {}",
+                    safe_idx.len(),
+                    fmt_size(safe_wasted)
+                ))
+                .strong(),
+            );
+            if hidden > 0 {
+                ui.label(
+                    egui::RichText::new(format!("（另 {hidden} 组位于系统/程序目录，不建议删除）"))
+                        .color(egui::Color32::GRAY)
+                        .size(11.0),
+                );
+            }
+            ui.checkbox(&mut self.dup_safe_only, "仅显示可清理组");
+        });
         ui.add_space(4.0);
+        let mut confirm: Option<Vec<PathBuf>> = None;
+        let safe_only = self.dup_safe_only;
         egui::ScrollArea::both()
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                for group in &self.dup_groups {
-                    egui::CollapsingHeader::new(format!(
-                        "{} × {} 份 — 浪费 {}",
-                        fmt_size(group.size),
-                        group.paths.len(),
-                        fmt_size(group.wasted())
-                    ))
+                for (group, &risk) in self.dup_groups.iter().zip(risks.iter()) {
+                    if safe_only && risk == dupes::Risk::High {
+                        continue;
+                    }
+                    let (tag, tag_color) = match risk {
+                        dupes::Risk::Low => ("可清理", egui::Color32::from_rgb(0x2e, 0x7d, 0x32)),
+                        dupes::Risk::Medium => {
+                            ("谨慎：应用数据/缓存", egui::Color32::from_rgb(0xd0, 0x7c, 0x2e))
+                        }
+                        dupes::Risk::High => {
+                            ("不建议删除：系统/程序目录", egui::Color32::from_rgb(0xc0, 0x39, 0x2b))
+                        }
+                    };
+                    egui::CollapsingHeader::new(
+                        egui::RichText::new(format!(
+                            "{} × {} 份 — 浪费 {} ｜ {}",
+                            fmt_size(group.size),
+                            group.paths.len(),
+                            fmt_size(group.wasted()),
+                            tag
+                        ))
+                        .color(tag_color),
+                    )
                     .id_salt(&group.hash)
                     .show(ui, |ui| {
+                        let enabled = risk != dupes::Risk::High;
+                        if group.paths.len() >= 2
+                            && ui
+                                .add_enabled(
+                                    enabled,
+                                    egui::Button::new("🗑 仅保留第一份（其余移入回收站）").small(),
+                                )
+                                .on_disabled_hover_text(
+                                    "组内含系统/程序目录的文件，删除会破坏对应应用",
+                                )
+                                .clicked()
+                        {
+                            confirm = Some(group.paths[1..].to_vec());
+                        }
                         for path in &group.paths {
                             let full = path.to_string_lossy().into_owned();
                             let resp = ui
                                 .selectable_label(false, ellipsize(&full, 90))
                                 .on_hover_text(&full);
-                            resp.clone()
-                                .context_menu(|ui| node_context_menu(ui, path));
+                            resp.clone().context_menu(|ui| {
+                                node_context_menu(ui, path);
+                                ui.separator();
+                                let file_ok = dupes::risk_of(path) != dupes::Risk::High;
+                                if ui
+                                    .add_enabled(file_ok, egui::Button::new("🗑 移入回收站"))
+                                    .on_disabled_hover_text("系统/程序目录的文件，不建议删除")
+                                    .clicked()
+                                {
+                                    confirm = Some(vec![path.clone()]);
+                                    ui.close_menu();
+                                }
+                            });
                             if resp.clicked() {
                                 Self::reveal_in_explorer(path, true);
                             }
@@ -1242,6 +1369,30 @@ impl DisknanaApp {
                     });
                 }
             });
+        if let Some(files) = confirm {
+            self.dup_confirm = Some(files);
+        }
+    }
+
+    /// 把文件移入回收站（可恢复），并从查重结果中移除。
+    fn delete_dup_files(&mut self, files: &[PathBuf]) {
+        let mut ok: Vec<PathBuf> = Vec::new();
+        let mut fail = 0usize;
+        for f in files {
+            match trash::delete(f) {
+                Ok(()) => ok.push(f.clone()),
+                Err(_) => fail += 1,
+            }
+        }
+        for g in &mut self.dup_groups {
+            g.paths.retain(|p| !ok.contains(p));
+        }
+        self.dup_groups.retain(|g| g.paths.len() >= 2);
+        self.status_msg = if fail > 0 {
+            format!("已将 {} 个文件移入回收站，{} 个失败", ok.len(), fail)
+        } else {
+            format!("已将 {} 个文件移入回收站", ok.len())
+        };
     }
 
     /// 把当前视图的数据导出为 CSV（UTF-8 带 BOM，Excel 可直接打开）。
@@ -1420,6 +1571,15 @@ impl eframe::App for DisknanaApp {
             self.filter = f;
             self.color_mode = ColorMode::TopDir;
         }
+        // 分布面板右键"跳转到目录树"（类型选中状态保留，切回来面板仍在）。
+        let goto_dir: Option<usize> =
+            ctx.data_mut(|d| d.remove_temp(egui::Id::new("goto_dir_tree")));
+        if let Some(id) = goto_dir {
+            self.color_mode = ColorMode::TopDir;
+            self.selected = Some(id);
+            self.expand_to(id);
+            self.reveal = Some(id);
+        }
 
         // ── 顶部工具栏 ──────────────────────────────────────────
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
@@ -1588,6 +1748,9 @@ impl eframe::App for DisknanaApp {
                     {
                         match self.export_csv() {
                             Ok(p) => {
+                                // 导出文件会触发监听事件，登记为自身写入避免误报"有变动"
+                                self.self_writes.push(p.clone());
+                                self.self_writes.truncate(8);
                                 self.status_msg = format!("已导出：{}", p.display());
                             }
                             Err(e) => {
@@ -1688,6 +1851,65 @@ impl eframe::App for DisknanaApp {
             }
         }
 
+        // ── 重复文件删除确认窗 ───────────────────────────────────
+        if let Some(files) = self.dup_confirm.clone() {
+            let freed: u64 = files
+                .iter()
+                .map(|f| {
+                    self.dup_groups
+                        .iter()
+                        .find(|g| g.paths.contains(f))
+                        .map(|g| g.size)
+                        .unwrap_or(0)
+                })
+                .sum();
+            let mut close = false;
+            let mut do_delete = false;
+            egui::Window::new("🗑 确认删除")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "将把以下 {} 个重复文件移入回收站（可恢复），释放 {}：",
+                        files.len(),
+                        fmt_size(freed)
+                    ));
+                    ui.add_space(4.0);
+                    for f in files.iter().take(8) {
+                        ui.label(
+                            egui::RichText::new(ellipsize(&f.to_string_lossy(), 70)).size(11.5),
+                        );
+                    }
+                    if files.len() > 8 {
+                        ui.label(
+                            egui::RichText::new(format!("… 共 {} 个", files.len()))
+                                .color(egui::Color32::GRAY)
+                                .size(11.0),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(egui::RichText::new("移入回收站").strong())
+                            .clicked()
+                        {
+                            do_delete = true;
+                            close = true;
+                        }
+                        if ui.button("取消").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if do_delete {
+                self.delete_dup_files(&files);
+            }
+            if close {
+                self.dup_confirm = None;
+            }
+        }
+
         // ── 底部状态栏 ──────────────────────────────────────────
         egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
             ui.add_space(2.0);
@@ -1713,6 +1935,16 @@ impl eframe::App for DisknanaApp {
                     ui.label(&self.status_msg);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.fs_changed && !self.scanning {
+                        if ui
+                            .button(egui::RichText::new("⟳ 有变动 · 点击刷新").strong())
+                            .on_hover_text("检测到文件新增/改名，点击重新扫描")
+                            .clicked()
+                        {
+                            self.start_scan();
+                        }
+                        ui.separator();
+                    }
                     if let Some(tree) = &self.tree {
                         let r = tree.node(tree.root);
                         ui.label(
@@ -2183,10 +2415,7 @@ fn csv_field(s: &str) -> String {
 /// 目录节点右键菜单：打开位置 / 复制路径。
 fn node_context_menu(ui: &mut egui::Ui, path: &std::path::Path) {
     if ui.button("📂 在资源管理器中打开").clicked() {
-        let p = path.to_path_buf();
-        std::thread::spawn(move || {
-            let _ = std::process::Command::new("explorer.exe").arg(&p).spawn();
-        });
+        DisknanaApp::reveal_in_explorer(path, path.is_file());
         ui.close_menu();
     }
     if ui.button("📋 复制路径").clicked() {
@@ -2302,11 +2531,38 @@ fn paint_treemap(
     };
     let hovered = resp.hover_pos().and_then(hit);
 
-    // 右键菜单（仅目录树）
+    // 右键菜单
     if kind == TreeKind::Dirs {
         resp.context_menu(|ui| {
             if let Some(id) = ui.ctx().pointer_interact_pos().and_then(hit) {
                 node_context_menu(ui, &tree.node(id).path);
+            }
+        });
+    } else {
+        // 类型树图块：查看分布 / 按扩展名筛选目录树 / 复制名称
+        resp.context_menu(|ui| {
+            if let Some(id) = ui.ctx().pointer_interact_pos().and_then(hit) {
+                let n = tree.node(id);
+                if ui.button("🔍 在左侧查看分布").clicked() {
+                    *selected = Some(id);
+                    ui.close_menu();
+                }
+                if n.children.is_empty() && n.name.starts_with('.') {
+                    if ui
+                        .button("🌲 在目录树中筛选此扩展名")
+                        .on_hover_text("切回目录模式并按该扩展名筛选")
+                        .clicked()
+                    {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new("type_ext_filter"), n.name.clone())
+                        });
+                        ui.close_menu();
+                    }
+                }
+                if ui.button("📋 复制名称").clicked() {
+                    ui.ctx().copy_text(n.name.clone());
+                    ui.close_menu();
+                }
             }
         });
     }
@@ -2331,17 +2587,8 @@ fn paint_treemap(
             }
         }
         TreeKind::Types => {
-            if resp.double_clicked() {
-                if let Some(id) = hovered {
-                    let n = tree.node(id);
-                    if n.children.is_empty() && n.name.starts_with('.') {
-                        // 双击扩展名 → 切回目录模式并筛选
-                        ui.ctx().data_mut(|d| {
-                            d.insert_temp(egui::Id::new("type_ext_filter"), n.name.clone())
-                        });
-                    }
-                }
-            } else if resp.clicked() {
+            // 单击选中（左侧显示分布）；双击不再跳转，避免打断查看
+            if resp.clicked() {
                 if let Some(id) = hovered {
                     *selected = Some(id);
                 }
@@ -2520,6 +2767,12 @@ fn build_paint_list(
 /// 树图双击下钻：把目标节点暂存到上下文，下一帧由 App 读取。
 fn set_view_root(ui: &egui::Ui, id: usize) {
     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("drill_down"), id));
+}
+
+/// 分布面板右键"跳转到目录树"：把目标节点暂存到上下文，下一帧由 App 读取。
+fn goto_request(ui: &egui::Ui, id: usize) {
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new("goto_dir_tree"), id));
 }
 
 /// 按一级目录取色。

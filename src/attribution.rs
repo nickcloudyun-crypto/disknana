@@ -180,6 +180,68 @@ fn read_appx_packages() -> Vec<(String, String, String)> {
     Vec::new()
 }
 
+/// 在应用安装目录里找主程序 exe（供提取图标）：
+/// 顶层 + 第一层子目录内，名称与应用名匹配的优先，否则取体积最大的 exe。
+pub fn find_app_icon_exe(dir: &std::path::Path, app_name: &str) -> Option<PathBuf> {
+    let norm_app = normalize(app_name);
+    let mut best: Option<(i32, u64, PathBuf)> = None; // (匹配分, 体积, 路径)
+    // BFS 两层子目录（如 Adobe\Adobe Photoshop 2025\），目录总量封顶 256
+    let mut dirs: Vec<PathBuf> = vec![dir.to_path_buf()];
+    let mut frontier: Vec<PathBuf> = vec![dir.to_path_buf()];
+    for _ in 0..2 {
+        let mut next = Vec::new();
+        for d in &frontier {
+            if let Ok(rd) = std::fs::read_dir(d) {
+                for e in rd.flatten().take(48) {
+                    if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        next.push(e.path());
+                    }
+                }
+            }
+            if dirs.len() + next.len() >= 256 {
+                break;
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        dirs.extend(next.iter().take(256usize.saturating_sub(dirs.len())).cloned());
+        frontier = next;
+    }
+    for d in &dirs {
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let is_exe = p
+                .extension()
+                .map(|x| x.eq_ignore_ascii_case("exe"))
+                .unwrap_or(false);
+            if !is_exe {
+                continue;
+            }
+            let stem = p
+                .file_stem()
+                .map(|s| normalize(&s.to_string_lossy()))
+                .unwrap_or_default();
+            let name_hit = !stem.is_empty()
+                && norm_app.len() >= 3
+                && (norm_app.contains(&stem) || stem.contains(&norm_app));
+            let score = if name_hit { 2 } else { 0 };
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            let better = match &best {
+                None => true,
+                Some((s, sz, _)) => score > *s || (score == *s && size > *sz),
+            };
+            if better {
+                best = Some((score, size, p));
+            }
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
 /// 分析目录树，输出按占用降序的应用列表。
 pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
     let root_path = path_key(&tree.node(tree.root).path);
@@ -268,12 +330,27 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
     for pf in ["Program Files", "Program Files (x86)"] {
         let pf_path = format!("{}\\{}", root_path, pf.to_lowercase());
         if let Some(&pf_id) = by_path.get(&pf_path) {
+            // 系统/共享组件容器目录不算应用（如 Common Files、Windows Kits）
+            const PF_GENERIC: &[&str] = &[
+                "common files",
+                "microsoft",
+                "windows",
+                "windows kits",
+                "internet explorer",
+                "dotnet",
+                "reference assemblies",
+                "modifiablewindowsapps",
+                "windows defender",
+            ];
             for &child in &tree.node(pf_id).children {
                 if claimed.contains(&child) {
                     continue;
                 }
-                claimed.insert(child);
                 let n = tree.node(child);
+                if PF_GENERIC.contains(&n.name.to_lowercase().as_str()) {
+                    continue; // 不 claimed、不入列表
+                }
+                claimed.insert(child);
                 apps.push(AppInfo {
                     name: n.name.clone(),
                     size: n.size,
@@ -307,6 +384,16 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
         let parent = tree.node(n.parent);
         let pk = path_key(&parent.path);
         if !(pk.ends_with("\\appdata\\local") || pk.ends_with("\\appdata\\roaming")) {
+            continue;
+        }
+        // 包管理器缓存/通用容器目录不算应用，直接归入“其他”
+        const APPDATA_GENERIC: &[&str] = &[
+            "npm", "npm-cache", "programs", "packages", "temp", "cache", "caches",
+            "nuget", "pip", "yarn", "deno", "microsoft",
+        ];
+        if APPDATA_GENERIC.contains(&n.name.to_lowercase().as_str()) {
+            other_size += n.size;
+            other_files += n.files;
             continue;
         }
         let norm = normalize(&n.name);
