@@ -7,9 +7,14 @@ description = "Windows 磁盘占用分析工具（树图可视化）"
 [dependencies]
 eframe = "0.31"
 rayon = "1"
+winreg = "0.52"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

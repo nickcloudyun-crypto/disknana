@@ -1,17 +1,21 @@
 //! Disknana — Windows 磁盘占用分析（树图可视化界面）。
 //!
 //! 布局（对应 ui-mockups/4-treemap.html）：
-//!   顶部工具栏：卷选择 / 着色方式 / 筛选 / 重新扫描
+//!   顶部工具栏：卷选择 / 着色方式 / 筛选 / 重新扫描；第二行：视图切换 / 导出 CSV
 //!   左侧：目录树（可展开、选中、聚焦）
-//!   右侧：squarified treemap（悬浮查看、单击选中、双击下钻）
+//!   右侧：squarified treemap / 大文件榜 / 文件类型 / 应用归因 / 清理建议 / 趋势
 //!   底部：状态栏（选中项明细 / 扫描进度）
 
+mod attribution;
+mod clean;
+mod history;
+mod mft;
 mod model;
 mod scanner;
 mod treemap;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
@@ -35,6 +39,42 @@ const PALETTE: [egui::Color32; 12] = [
     egui::Color32::from_rgb(0x4f, 0xc1, 0xff), // 天蓝
     egui::Color32::from_rgb(0xa0, 0x79, 0xdb), // 深紫
 ];
+
+/// 中央面板视图。
+#[derive(PartialEq, Clone, Copy)]
+enum View {
+    Treemap,
+    BigFiles,
+    FileTypes,
+    Apps,
+    Clean,
+    Trend,
+}
+
+const VIEWS: [(View, &str); 6] = [
+    (View::Treemap, "🗺 树图"),
+    (View::BigFiles, "📄 大文件"),
+    (View::FileTypes, "🧩 文件类型"),
+    (View::Apps, "📦 应用"),
+    (View::Clean, "🧹 清理"),
+    (View::Trend, "📈 趋势"),
+];
+
+/// 树图着色/数据模式。
+#[derive(PartialEq, Clone, Copy)]
+enum ColorMode {
+    /// 按一级目录着色（目录树）。
+    TopDir,
+    /// 按文件类型着色（类别 → 扩展名的合成树）。
+    FileType,
+}
+
+/// paint_treemap 的交互模式：目录树可下钻/右键，类型树双击回筛。
+#[derive(PartialEq, Clone, Copy)]
+enum TreeKind {
+    Dirs,
+    Types,
+}
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -90,6 +130,8 @@ struct DisknanaApp {
     tree: Option<Tree>,
     view_root: usize,
     selected: Option<usize>,
+    /// 树图点击后需要在目录树中滚动定位的节点。
+    reveal: Option<usize>,
     expanded: HashSet<usize>,
     filter: String,
     scanning: bool,
@@ -98,7 +140,51 @@ struct DisknanaApp {
     scan_rx: Option<mpsc::Receiver<scanner::ScanMsg>>,
     scan_started: Option<Instant>,
     scan_secs: f64,
+    scan_mode: &'static str,
+    can_mft: bool,
     status_msg: String,
+    /// 当前中央面板视图。
+    view: View,
+    /// 大文件榜（扫描完成时快照，按大小降序）：(路径, 逻辑大小, 磁盘分配大小)。
+    top_files: Vec<(PathBuf, u64, Option<u64>)>,
+    /// 扩展名统计快照（按字节降序）：(扩展名, 文件数, 字节数)。
+    ext_stats: Vec<(String, u64, u64)>,
+    /// 应用归因结果（按占用降序）。
+    apps: Vec<attribution::AppInfo>,
+    /// 清理建议。
+    clean_items: Vec<clean::CleanItem>,
+    /// 趋势对比（历史不足两次扫描时为 None）。
+    trend: Option<history::Trend>,
+    /// 树图着色模式。
+    color_mode: ColorMode,
+    /// 按文件类型合成的二级树（类别 → 扩展名），数据来自 ext_stats。
+    type_tree: Option<Tree>,
+    /// 类型树图中的选中项（与目录树的 selected 分开，避免 id 串树）。
+    type_selected: Option<usize>,
+    /// 类型分布缓存：(类型树节点 id, [(目录树节点 id, 字节, 文件数)])。
+    type_dist: Option<(usize, Vec<(usize, u64, u64)>)>,
+    /// 树图布局缓存；扫描中限频重建，窗口尺寸变化防抖重建。
+    paint_cache: Option<LayoutCache>,
+}
+
+/// 树图布局缓存。
+struct LayoutCache {
+    /// 数据指纹（视角 / 节点数 / 根大小）。
+    data_key: u64,
+    /// 画布尺寸（f32 位模式）。
+    w_bits: u32,
+    h_bits: u32,
+    built: Instant,
+    list: Vec<PaintItem>,
+}
+
+/// 树图绘制项（布局缓存的元素）。
+struct PaintItem {
+    id: usize,
+    rect: egui::Rect,
+    depth: usize,
+    /// true = 叶子/空目录覆盖层（纯填充，无交互）；false = 常规块（填充+描边+交互）
+    leaf_overlay: bool,
 }
 
 impl DisknanaApp {
@@ -110,6 +196,7 @@ impl DisknanaApp {
             tree: None,
             view_root: 0,
             selected: None,
+            reveal: None,
             expanded: HashSet::new(),
             filter: String::new(),
             scanning: false,
@@ -118,7 +205,20 @@ impl DisknanaApp {
             scan_rx: None,
             scan_started: None,
             scan_secs: 0.0,
+            scan_mode: "目录遍历",
+            can_mft: false,
             status_msg: "就绪".to_owned(),
+            view: View::Treemap,
+            top_files: Vec::new(),
+            ext_stats: Vec::new(),
+            apps: Vec::new(),
+            clean_items: Vec::new(),
+            trend: None,
+            color_mode: ColorMode::TopDir,
+            type_tree: None,
+            type_selected: None,
+            type_dist: None,
+            paint_cache: None,
         };
         // 默认选中系统盘（通常为 C）。
         if let Some(pos) = app.drives.iter().position(|d| d.letter == 'C') {
@@ -133,14 +233,22 @@ impl DisknanaApp {
             self.status_msg = "未发现可用磁盘".to_owned();
             return;
         }
-        self.cancel.store(false, Ordering::Relaxed);
+        // 先取消旧扫描线程，再换新的 cancel 标志（否则旧线程会用到新标志继续跑）
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
         self.counter = Arc::new(ScanCounter::default());
         let root = PathBuf::from(format!("{}:\\", self.drives[self.drive_idx].letter));
+        let letter = self.drives[self.drive_idx].letter;
+        self.can_mft = mft::can_open_volume(letter);
+        self.scan_mode = if self.can_mft { "MFT 直读" } else { "目录遍历" };
         let cancel = self.cancel.clone();
         let counter = self.counter.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            scanner::scan(root, &cancel, &counter, &tx);
+            // 管理员权限下直读 MFT（秒级），否则回退到目录遍历
+            if !mft::scan(letter, &cancel, &counter, &tx) {
+                scanner::scan(root, &cancel, &counter, &tx);
+            }
         });
         self.scan_rx = Some(rx);
         self.scanning = true;
@@ -148,6 +256,15 @@ impl DisknanaApp {
         self.tree = None;
         self.selected = None;
         self.expanded.clear();
+        self.top_files.clear();
+        self.ext_stats.clear();
+        self.apps.clear();
+        self.clean_items.clear();
+        self.trend = None;
+        self.type_tree = None;
+        self.type_selected = None;
+        self.type_dist = None;
+        self.paint_cache = None;
         self.status_msg = format!("正在扫描 {}: …", self.drives[self.drive_idx].letter);
     }
 
@@ -206,6 +323,7 @@ impl DisknanaApp {
                 "扫描完成：{} 个文件，{} 个目录不可访问，用时 {:.1}s",
                 files, inacc, self.scan_secs
             );
+            self.snapshot_stats();
         } else {
             self.scan_rx = Some(rx);
             self.status_msg = format!(
@@ -217,6 +335,60 @@ impl DisknanaApp {
         }
     }
 
+    /// 扫描完成后：快照大文件榜/扩展名统计，计算应用归因、清理建议并记录历史。
+    fn snapshot_stats(&mut self) {
+        let mut top: Vec<(PathBuf, u64, Option<u64>)> = {
+            let heap = self.counter.top_files.lock().unwrap();
+            heap.iter()
+                .map(|r| ((r.0).1.clone(), (r.0).0, None))
+                .collect()
+        };
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        // 仅对榜内文件查询磁盘分配大小（每文件一次系统调用），
+        // 稀疏/压缩文件（如 Steam 预分配的下载文件）此处会远小于逻辑大小。
+        for item in &mut top {
+            item.2 = scanner::allocated_size(&item.0);
+        }
+        self.top_files = top;
+
+        let mut exts: Vec<(String, u64, u64)> = {
+            let stats = self.counter.ext_stats.lock().unwrap();
+            stats
+                .iter()
+                .map(|(k, (c, b))| (k.clone(), *c, *b))
+                .collect()
+        };
+        exts.sort_by(|a, b| b.2.cmp(&a.2));
+        self.ext_stats = exts;
+
+        // 按文件类型的合成树（类别 → 扩展名）
+        if !self.drives.is_empty() {
+            let root_name = format!("{}:\\", self.drives[self.drive_idx].letter);
+            self.type_tree = Some(build_type_tree(&self.ext_stats, root_name));
+            self.type_selected = None;
+            self.type_dist = None;
+        }
+
+        if let Some(tree) = &self.tree {
+            self.apps = attribution::analyze(tree);
+            let letter = self.drives[self.drive_idx].letter;
+            self.clean_items = clean::suggestions(tree, letter);
+
+            // 记录历史：根 + 一级目录
+            let root = tree.root;
+            let mut entries: Vec<(String, u64)> = vec![(
+                tree.node(root).path.to_string_lossy().into_owned(),
+                tree.node(root).size,
+            )];
+            for &c in &tree.node(root).children {
+                let n = tree.node(c);
+                entries.push((n.path.to_string_lossy().into_owned(), n.size));
+            }
+            history::append(letter, &entries);
+            self.trend = history::load_trend(letter);
+        }
+    }
+
     /// 确保某节点在目录树中可见（展开其所有祖先）。
     fn expand_to(&mut self, id: usize) {
         if let Some(tree) = &self.tree {
@@ -225,13 +397,558 @@ impl DisknanaApp {
             }
         }
     }
+
+    /// 在资源管理器中定位文件（/select）或打开目录。
+    fn reveal_in_explorer(path: &Path, is_file: bool) {
+        let p = path.to_path_buf();
+        std::thread::spawn(move || {
+            if is_file {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(format!("/select,{}", p.to_string_lossy()))
+                    .spawn();
+            } else {
+                let _ = std::process::Command::new("explorer.exe").arg(&p).spawn();
+            }
+        });
+    }
+
+    fn empty_hint(ui: &mut egui::Ui, scanning: bool) {
+        ui.centered_and_justified(|ui| {
+            if scanning {
+                ui.label("扫描完成后展示…");
+            } else {
+                ui.label("暂无数据");
+            }
+        });
+    }
+
+    /// 大文件榜视图。
+    fn show_big_files(&mut self, ui: &mut egui::Ui) {
+        if self.top_files.is_empty() {
+            Self::empty_hint(ui, self.scanning);
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                egui::Grid::new("bigfiles")
+                    .num_columns(5)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("#");
+                        ui.strong("大小");
+                        ui.strong("占用空间");
+                        ui.strong("文件");
+                        ui.strong("路径");
+                        ui.end_row();
+                        for (i, (path, size, alloc)) in self.top_files.iter().enumerate() {
+                            ui.label(format!("{}", i + 1));
+                            ui.label(fmt_size(*size));
+                            // 分配大小显著小于逻辑大小（稀疏/压缩）时标橙提示
+                            match alloc {
+                                Some(a) if *a + (1 << 20) < *size => {
+                                    ui.label(
+                                        egui::RichText::new(fmt_size(*a))
+                                            .color(egui::Color32::from_rgb(0xd0, 0x7c, 0x2e)),
+                                    )
+                                    .on_hover_text("稀疏/压缩文件：实际占用小于逻辑大小");
+                                }
+                                Some(a) => {
+                                    ui.label(fmt_size(*a));
+                                }
+                                None => {
+                                    ui.label("-");
+                                }
+                            }
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let full = path.to_string_lossy().into_owned();
+                            let resp = ui
+                                .selectable_label(false, ellipsize(&name, 36))
+                                .on_hover_text(&full);
+                            resp.clone()
+                                .context_menu(|ui| node_context_menu(ui, path));
+                            if resp.clicked() {
+                                Self::reveal_in_explorer(path, true);
+                            }
+                            let dir = path
+                                .parent()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            ui.label(
+                                egui::RichText::new(ellipsize(&dir, 52))
+                                    .color(egui::Color32::GRAY)
+                                    .size(11.0),
+                            )
+                            .on_hover_text(&full);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    /// 文件类型统计视图。点击扩展名 → 回到树图并按该扩展名筛选。
+    fn show_file_types(&mut self, ui: &mut egui::Ui) {
+        if self.ext_stats.is_empty() {
+            Self::empty_hint(ui, self.scanning);
+            return;
+        }
+        let total: u64 = self.ext_stats.iter().map(|e| e.2).sum();
+        let mut set_filter: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                egui::Grid::new("filetypes")
+                    .num_columns(4)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.strong("扩展名");
+                        ui.strong("文件数");
+                        ui.strong("总大小");
+                        ui.strong("占比");
+                        ui.end_row();
+                        for (ext, count, bytes) in &self.ext_stats {
+                            let label = if ext == "(无扩展名)" {
+                                ext.clone()
+                            } else {
+                                format!(".{ext}")
+                            };
+                            let resp = ui.selectable_label(false, label);
+                            if ext != "(无扩展名)" && resp.clicked() {
+                                set_filter = Some(ext.clone());
+                            }
+                            ui.label(format!("{count}"));
+                            ui.label(fmt_size(*bytes));
+                            let frac = if total > 0 {
+                                *bytes as f32 / total as f32
+                            } else {
+                                0.0
+                            };
+                            ui.add_sized(
+                                [140.0, 14.0],
+                                egui::ProgressBar::new(frac)
+                                    .text(format!("{:.1}%", frac * 100.0)),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            });
+        if let Some(ext) = set_filter {
+            self.filter = format!(".{ext}");
+            self.view = View::Treemap;
+        }
+    }
+
+    /// 应用归因视图。点击行 → 回到树图并在目录树中定位。
+    fn show_apps(&mut self, ui: &mut egui::Ui) {
+        if self.apps.is_empty() {
+            Self::empty_hint(ui, self.scanning);
+            return;
+        }
+        let mut goto: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                egui::Grid::new("apps").num_columns(4).striped(true).show(ui, |ui| {
+                    ui.strong("应用");
+                    ui.strong("来源");
+                    ui.strong("占用");
+                    ui.strong("文件数");
+                    ui.end_row();
+                    for app in &self.apps {
+                        let resp = ui
+                            .selectable_label(false, ellipsize(&app.name, 44))
+                            .on_hover_text(&app.name);
+                        if resp.clicked() {
+                            goto = app.node;
+                        }
+                        ui.label(
+                            egui::RichText::new(app.source)
+                                .color(egui::Color32::GRAY)
+                                .size(11.5),
+                        );
+                        ui.label(fmt_size(app.size));
+                        ui.label(format!("{}", app.files));
+                        ui.end_row();
+                    }
+                });
+            });
+        if let Some(id) = goto {
+            self.selected = Some(id);
+            self.expand_to(id);
+            self.reveal = Some(id);
+            self.view = View::Treemap;
+        }
+    }
+
+    /// 清理建议视图。只建议、不代删；回收站清空由 Windows 弹确认。
+    fn show_clean(&mut self, ui: &mut egui::Ui) {
+        let mut goto: Option<usize> = None;
+        let mut open: Option<PathBuf> = None;
+        let mut empty_bin = false;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("仅提供建议与快捷入口，不会自动删除任何文件。")
+                        .color(egui::Color32::GRAY)
+                        .size(11.5),
+                );
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("🗑 回收站");
+                    ui.label(
+                        egui::RichText::new("（扫描不统计其大小）")
+                            .color(egui::Color32::GRAY)
+                            .size(11.0),
+                    );
+                    if ui.button("清空回收站…").clicked() {
+                        empty_bin = true;
+                    }
+                });
+                ui.separator();
+
+                egui::Grid::new("clean").num_columns(4).striped(true).show(ui, |ui| {
+                    ui.strong("项目");
+                    ui.strong("可释放");
+                    ui.strong("路径");
+                    ui.strong("操作");
+                    ui.end_row();
+                    for item in &self.clean_items {
+                        ui.label(&item.title);
+                        ui.label(fmt_size(item.size));
+                        let full = item.path.to_string_lossy().into_owned();
+                        ui.label(
+                            egui::RichText::new(ellipsize(&full, 44))
+                                .color(egui::Color32::GRAY)
+                                .size(11.0),
+                        )
+                        .on_hover_text(&full);
+                        ui.horizontal(|ui| {
+                            if ui.small_button("打开位置").clicked() {
+                                open = Some(item.path.clone());
+                            }
+                            if item.node.is_some() && ui.small_button("树图查看").clicked() {
+                                goto = item.node;
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
+        if empty_bin {
+            let letter = self.drives[self.drive_idx].letter;
+            std::thread::spawn(move || {
+                clean::empty_recycle_bin(letter);
+            });
+            self.status_msg = "已请求清空回收站（请在系统确认框中确认）".to_owned();
+        }
+        if let Some(p) = open {
+            Self::reveal_in_explorer(&p, false);
+        }
+        if let Some(id) = goto {
+            self.selected = Some(id);
+            self.expand_to(id);
+            self.reveal = Some(id);
+            self.view = View::Treemap;
+        }
+    }
+
+    /// 趋势视图：对比最近两次扫描的一级目录变化。
+    fn show_trend(&mut self, ui: &mut egui::Ui) {
+        let Some(trend) = &self.trend else {
+            ui.centered_and_justified(|ui| {
+                ui.label("需要至少两次扫描记录才能对比趋势，请再扫描一次。");
+            });
+            return;
+        };
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "上次扫描：{} · 本次扫描：{}",
+                        history::age_text(trend.prev_age_secs),
+                        history::age_text(trend.cur_age_secs)
+                    ))
+                    .color(egui::Color32::GRAY)
+                    .size(11.5),
+                );
+                ui.add_space(4.0);
+                egui::Grid::new("trend").num_columns(4).striped(true).show(ui, |ui| {
+                    ui.strong("目录");
+                    ui.strong("上次");
+                    ui.strong("本次");
+                    ui.strong("变化");
+                    ui.end_row();
+                    for row in &trend.rows {
+                        ui.label(ellipsize(&row.path, 48));
+                        ui.label(fmt_size(row.prev));
+                        ui.label(fmt_size(row.cur));
+                        let (text, color) = match row.cur.cmp(&row.prev) {
+                            std::cmp::Ordering::Greater => (
+                                format!("+{}", fmt_size(row.cur - row.prev)),
+                                egui::Color32::LIGHT_RED,
+                            ),
+                            std::cmp::Ordering::Less => (
+                                format!("-{}", fmt_size(row.prev - row.cur)),
+                                egui::Color32::LIGHT_GREEN,
+                            ),
+                            std::cmp::Ordering::Equal => {
+                                ("0 B".to_owned(), egui::Color32::GRAY)
+                            }
+                        };
+                        ui.label(egui::RichText::new(text).color(color));
+                        ui.end_row();
+                    }
+                });
+            });
+    }
+
+    /// 类型分布面板：右侧类型树图选中类别/扩展名后，左侧显示它分布在哪些目录。
+    fn show_type_distribution(&mut self, ui: &mut egui::Ui) {
+        let (Some(sel), Some(tt), Some(tree)) =
+            (self.type_selected, &self.type_tree, &self.tree)
+        else {
+            ui.centered_and_justified(|ui| {
+                ui.label(if self.scanning {
+                    "扫描完成后展示…"
+                } else {
+                    "在右侧树图中点击类别或扩展名"
+                });
+            });
+            return;
+        };
+
+        // 选中变化时重算分布
+        if self.type_dist.as_ref().map(|(id, _)| *id) != Some(sel) {
+            let rows = self.compute_type_dist(tree, tt, sel);
+            self.type_dist = Some((sel, rows));
+        }
+
+        let title = tt.node(sel).name.clone();
+        let (_, rows) = self.type_dist.as_ref().unwrap();
+        let total: u64 = rows.iter().map(|r| r.1).sum();
+        ui.label(egui::RichText::new(format!("「{}」分布", title)).strong());
+        ui.label(
+            egui::RichText::new(format!(
+                "共 {} · 分布在 {} 个目录（点击行跳转目录树）",
+                fmt_size(total),
+                rows.len()
+            ))
+            .color(egui::Color32::GRAY)
+            .size(11.0),
+        );
+        ui.separator();
+
+        let mut goto: Option<usize> = None;
+        egui::ScrollArea::both()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                for &(dir_id, bytes, count) in rows {
+                    let n = tree.node(dir_id);
+                    let path_str = n.path.to_string_lossy();
+                    ui.horizontal(|ui| {
+                        let resp = ui
+                            .selectable_label(false, ellipsize(&path_str, 34))
+                            .on_hover_text(path_str.as_ref());
+                        if resp.clicked() {
+                            goto = Some(dir_id);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(fmt_size(bytes))
+                                    .color(egui::Color32::GRAY)
+                                    .size(11.5),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("{} 个", count))
+                                    .color(egui::Color32::DARK_GRAY)
+                                    .size(10.5),
+                            );
+                        });
+                    });
+                }
+            });
+
+        // 点击行 → 切回目录树并定位
+        if let Some(id) = goto {
+            self.color_mode = ColorMode::TopDir;
+            self.selected = Some(id);
+            self.expand_to(id);
+            self.reveal = Some(id);
+        }
+    }
+
+    /// 计算选中类型节点（类别或扩展名）在目录树上的分布。
+    fn compute_type_dist(&self, tree: &Tree, tt: &Tree, sel: usize) -> Vec<(usize, u64, u64)> {
+        // 选中节点覆盖的扩展名 id 集合
+        let ids: HashSet<u32> = if tt.node(sel).children.is_empty() {
+            let ext = tt.node(sel).name.trim_start_matches('.');
+            self.counter.ext_id_of(ext).into_iter().collect()
+        } else {
+            tt.node(sel)
+                .children
+                .iter()
+                .filter_map(|&c| {
+                    self.counter
+                        .ext_id_of(tt.node(c).name.trim_start_matches('.'))
+                })
+                .collect()
+        };
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        // 遍历目录树，聚合各目录直属文件中命中扩展名的大小/数量
+        let mut rows: Vec<(usize, u64, u64)> = Vec::new();
+        for (id, n) in tree.nodes.iter().enumerate() {
+            if n.ext_own.is_empty() {
+                continue;
+            }
+            let mut bytes = 0u64;
+            let mut count = 0u64;
+            for (eid, c, b) in &n.ext_own {
+                if ids.contains(eid) {
+                    bytes += b;
+                    count += c;
+                }
+            }
+            if bytes > 0 {
+                rows.push((id, bytes, count));
+            }
+        }
+        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        rows
+    }
+
+    /// 把当前视图的数据导出为 CSV（UTF-8 带 BOM，Excel 可直接打开）。
+    fn export_csv(&self) -> std::io::Result<PathBuf> {
+        let docs = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .map(|p| p.join("Documents"))
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "无法定位 Documents 目录")
+            })?;
+        std::fs::create_dir_all(&docs)?;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut out = String::new();
+        let tag = match self.view {
+            View::Treemap => {
+                out.push_str("路径,大小(字节),大小,文件数\n");
+                if let Some(tree) = &self.tree {
+                    let mut children = tree.node(tree.root).children.clone();
+                    children.sort_by_key(|&c| std::cmp::Reverse(tree.node(c).size));
+                    for c in children {
+                        let n = tree.node(c);
+                        out.push_str(&format!(
+                            "{},{},{},{}\n",
+                            csv_field(&n.path.to_string_lossy()),
+                            n.size,
+                            fmt_size(n.size),
+                            n.files
+                        ));
+                    }
+                }
+                "treemap"
+            }
+            View::BigFiles => {
+                out.push_str("路径,大小(字节),大小,占用空间(字节),占用空间\n");
+                for (path, size, alloc) in &self.top_files {
+                    let (a_bytes, a_text) = match alloc {
+                        Some(a) => (a.to_string(), fmt_size(*a)),
+                        None => (String::new(), String::new()),
+                    };
+                    out.push_str(&format!(
+                        "{},{},{},{},{}\n",
+                        csv_field(&path.to_string_lossy()),
+                        size,
+                        fmt_size(*size),
+                        a_bytes,
+                        a_text
+                    ));
+                }
+                "bigfiles"
+            }
+            View::FileTypes => {
+                out.push_str("扩展名,文件数,总大小(字节),总大小\n");
+                for (ext, count, bytes) in &self.ext_stats {
+                    out.push_str(&format!(
+                        "{},{},{},{}\n",
+                        csv_field(ext),
+                        count,
+                        bytes,
+                        fmt_size(*bytes)
+                    ));
+                }
+                "filetypes"
+            }
+            View::Apps => {
+                out.push_str("应用,来源,占用(字节),占用,文件数\n");
+                for app in &self.apps {
+                    out.push_str(&format!(
+                        "{},{},{},{},{}\n",
+                        csv_field(&app.name),
+                        app.source,
+                        app.size,
+                        fmt_size(app.size),
+                        app.files
+                    ));
+                }
+                "apps"
+            }
+            View::Clean => {
+                out.push_str("项目,路径,可释放(字节),可释放\n");
+                for item in &self.clean_items {
+                    out.push_str(&format!(
+                        "{},{},{},{}\n",
+                        csv_field(&item.title),
+                        csv_field(&item.path.to_string_lossy()),
+                        item.size,
+                        fmt_size(item.size)
+                    ));
+                }
+                "clean"
+            }
+            View::Trend => {
+                out.push_str("目录,上次(字节),本次(字节),变化(字节)\n");
+                if let Some(trend) = &self.trend {
+                    for row in &trend.rows {
+                        let delta = row.cur as i64 - row.prev as i64;
+                        out.push_str(&format!(
+                            "{},{},{},{}\n",
+                            csv_field(&row.path),
+                            row.prev,
+                            row.cur,
+                            delta
+                        ));
+                    }
+                }
+                "trend"
+            }
+        };
+
+        let path = docs.join(format!("disknana-{tag}-{ts}.csv"));
+        // BOM 让 Excel 正确识别 UTF-8 中文
+        std::fs::write(&path, format!("\u{FEFF}{out}"))?;
+        Ok(path)
+    }
 }
 
 impl eframe::App for DisknanaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
         if self.scanning {
-            ctx.request_repaint();
+            // 节流到约 10fps，避免满帧重绘拖慢交互
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
         // 树图双击下钻请求（由 paint_node 写入上下文）。
@@ -240,6 +957,21 @@ impl eframe::App for DisknanaApp {
             self.view_root = id;
             self.selected = Some(id);
             self.expand_to(id);
+            self.reveal = Some(id);
+        }
+        // 树图单击选中 → 目录树展开祖先并滚动定位。
+        let reveal: Option<usize> = ctx.data_mut(|d| d.remove_temp(egui::Id::new("reveal_node")));
+        if let Some(id) = reveal {
+            self.selected = Some(id);
+            self.expand_to(id);
+            self.reveal = Some(id);
+        }
+        // 类型树图双击扩展名 → 切回目录模式并按该扩展名筛选。
+        let ext_filter: Option<String> =
+            ctx.data_mut(|d| d.remove_temp(egui::Id::new("type_ext_filter")));
+        if let Some(f) = ext_filter {
+            self.filter = f;
+            self.color_mode = ColorMode::TopDir;
         }
 
         // ── 顶部工具栏 ──────────────────────────────────────────
@@ -293,17 +1025,35 @@ impl eframe::App for DisknanaApp {
 
                 ui.separator();
                 ui.label("着色:");
+                let mode_text = match self.color_mode {
+                    ColorMode::TopDir => "按一级目录",
+                    ColorMode::FileType => "按文件类型",
+                };
+                let mut picked_mode: Option<ColorMode> = None;
                 egui::ComboBox::from_id_salt("colormode")
-                    .selected_text("按一级目录")
+                    .selected_text(mode_text)
                     .show_ui(ui, |ui| {
-                        let _ = ui.selectable_label(true, "按一级目录");
-                        let _ = ui.selectable_label(false, "按文件类型（规划中）");
+                        if ui
+                            .selectable_label(self.color_mode == ColorMode::TopDir, "按一级目录")
+                            .clicked()
+                        {
+                            picked_mode = Some(ColorMode::TopDir);
+                        }
+                        if ui
+                            .selectable_label(self.color_mode == ColorMode::FileType, "按文件类型")
+                            .clicked()
+                        {
+                            picked_mode = Some(ColorMode::FileType);
+                        }
                     });
+                if let Some(m) = picked_mode {
+                    self.color_mode = m;
+                }
 
                 ui.separator();
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
-                        .desired_width(180.0)
+                        .desired_width(160.0)
                         .hint_text("🔍 筛选目录 / 文件名…"),
                 );
 
@@ -311,10 +1061,44 @@ impl eframe::App for DisknanaApp {
                     if ui.button("■ 停止").clicked() {
                         self.cancel.store(true, Ordering::Relaxed);
                     }
-                } else if ui.button("⟳ 重新扫描").clicked() {
-                    self.start_scan();
+                } else {
+                    if ui.button("⟳ 重新扫描").clicked() {
+                        self.start_scan();
+                    }
+                    if !self.can_mft
+                        && ui
+                            .button("⚡ 管理员模式")
+                            .on_hover_text("以管理员身份重启，启用 MFT 直读扫描（秒级）")
+                            .clicked()
+                    {
+                        relaunch_elevated();
+                    }
+                }
+            });
+
+            // 第二行：视图切换 + 导出
+            ui.horizontal(|ui| {
+                ui.label("视图:");
+                for (v, label) in VIEWS {
+                    if ui.selectable_label(self.view == v, label).clicked() {
+                        self.view = v;
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("⤓ 导出 CSV")
+                        .on_hover_text("把当前视图的数据导出到 Documents 目录")
+                        .clicked()
+                    {
+                        match self.export_csv() {
+                            Ok(p) => {
+                                self.status_msg = format!("已导出：{}", p.display());
+                            }
+                            Err(e) => {
+                                self.status_msg = format!("导出失败：{e}");
+                            }
+                        }
+                    }
                     ui.label(
                         egui::RichText::new("拖拽悬浮查看 · 双击下钻 · 单击选中")
                             .color(egui::Color32::GRAY)
@@ -331,7 +1115,12 @@ impl eframe::App for DisknanaApp {
             ui.horizontal(|ui| {
                 if let (Some(tree), Some(sel)) = (&self.tree, self.selected) {
                     let n = tree.node(sel);
-                    ui.label(format!("已选: {} — {}（{} 个文件）", n.name, fmt_size(n.size), n.files));
+                    ui.label(format!(
+                        "已选: {} — {}（{} 个文件）",
+                        n.name,
+                        fmt_size(n.size),
+                        n.files
+                    ));
                     ui.separator();
                     ui.label(
                         egui::RichText::new(n.path.to_string_lossy())
@@ -349,10 +1138,11 @@ impl eframe::App for DisknanaApp {
                         let r = tree.node(tree.root);
                         ui.label(
                             egui::RichText::new(format!(
-                                "总计 {} · {} 个文件 · 用时 {:.1}s",
+                                "总计 {} · {} 个文件 · 用时 {:.1}s · {}",
                                 fmt_size(r.size),
                                 r.files,
-                                self.scan_secs
+                                self.scan_secs,
+                                self.scan_mode
                             ))
                             .size(11.0),
                         );
@@ -362,13 +1152,17 @@ impl eframe::App for DisknanaApp {
             ui.add_space(2.0);
         });
 
-        // ── 左侧目录树 ──────────────────────────────────────────
+        // ── 左侧：目录树 / 类型分布（按文件类型模式下切换）────────
         egui::SidePanel::left("tree_panel")
             .resizable(true)
             .default_width(320.0)
             .width_range(200.0..=480.0)
             .show(ctx, |ui| {
                 ui.add_space(4.0);
+                if self.view == View::Treemap && self.color_mode == ColorMode::FileType {
+                    self.show_type_distribution(ui);
+                    return;
+                }
                 let filter = self.filter.clone();
                 if let Some(tree) = &self.tree {
                     let root = tree.root;
@@ -376,9 +1170,16 @@ impl eframe::App for DisknanaApp {
                         selected,
                         view_root,
                         expanded,
+                        reveal,
                         ..
                     } = self;
-                    show_tree_node(ui, tree, root, 0, &filter, selected, view_root, expanded);
+                    egui::ScrollArea::both()
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            show_tree_node(
+                                ui, tree, root, 0, &filter, selected, view_root, expanded, reveal,
+                            );
+                        });
                 } else {
                     ui.centered_and_justified(|ui| {
                         if self.scanning {
@@ -390,46 +1191,114 @@ impl eframe::App for DisknanaApp {
                 }
             });
 
-        // ── 中央：面包屑 + 树图 ─────────────────────────────────
-        egui::TopBottomPanel::top("breadcrumb").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if let Some(tree) = &self.tree {
-                    let chain = tree.ancestors(self.view_root);
-                    let last = *chain.last().unwrap_or(&self.view_root);
-                    for id in &chain {
-                        let n = tree.node(*id);
-                        let label = if *id == tree.root {
-                            n.path.to_string_lossy().into_owned()
-                        } else {
-                            n.name.clone()
-                        };
-                        let btn = ui.selectable_label(*id == last, label);
-                        if btn.clicked() {
-                            self.view_root = *id;
+        // ── 中央：面包屑（仅目录树图）+ 当前视图 ─────────────────
+        if self.view == View::Treemap && self.color_mode == ColorMode::TopDir {
+            egui::TopBottomPanel::top("breadcrumb").show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(tree) = &self.tree {
+                        let chain = tree.ancestors(self.view_root);
+                        let last = *chain.last().unwrap_or(&self.view_root);
+                        for id in &chain {
+                            let n = tree.node(*id);
+                            let label = if *id == tree.root {
+                                n.path.to_string_lossy().into_owned()
+                            } else {
+                                n.name.clone()
+                            };
+                            let btn = ui.selectable_label(*id == last, label);
+                            if btn.clicked() {
+                                self.view_root = *id;
+                            }
+                            if *id != last {
+                                ui.label("›");
+                            }
                         }
-                        if *id != last {
-                            ui.label("›");
-                        }
-                    }
-                }
-            });
-            ui.add_space(2.0);
-        });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(tree) = &self.tree {
-                let view = self.view_root;
-                paint_treemap(ui, tree, view, &mut self.selected);
-            } else {
-                ui.centered_and_justified(|ui| {
-                    if self.scanning {
-                        ui.spinner();
                     }
                 });
+                ui.add_space(2.0);
+            });
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            match self.view {
+                View::Treemap => match self.color_mode {
+                    ColorMode::TopDir => {
+                        if let Some(tree) = &self.tree {
+                            let view = self.view_root;
+                            paint_treemap(
+                                ui,
+                                tree,
+                                view,
+                                &mut self.selected,
+                                &mut self.paint_cache,
+                                TreeKind::Dirs,
+                                self.scanning,
+                            );
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                if self.scanning {
+                                    ui.spinner();
+                                }
+                            });
+                        }
+                    }
+                    ColorMode::FileType => {
+                        if let Some(tt) = &self.type_tree {
+                            let r = tt.root;
+                            paint_treemap(
+                                ui,
+                                tt,
+                                r,
+                                &mut self.type_selected,
+                                &mut self.paint_cache,
+                                TreeKind::Types,
+                                self.scanning,
+                            );
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                if self.scanning {
+                                    ui.spinner();
+                                }
+                            });
+                        }
+                    }
+                },
+                View::BigFiles => self.show_big_files(ui),
+                View::FileTypes => self.show_file_types(ui),
+                View::Apps => self.show_apps(ui),
+                View::Clean => self.show_clean(ui),
+                View::Trend => self.show_trend(ui),
             }
         });
     }
+}
+
+/// 以管理员身份重启自身（UAC 弹窗），用于启用 MFT 直读。
+#[cfg(windows)]
+fn relaunch_elevated() {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let verb: Vec<u16> = "runas".encode_utf16().chain(std::iter::once(0)).collect();
+    let exe_w: Vec<u16> = exe
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            exe_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+    std::process::exit(0);
 }
 
 /// 目录树递归渲染。
@@ -443,6 +1312,7 @@ fn show_tree_node(
     selected: &mut Option<usize>,
     view_root: &mut usize,
     expanded: &mut HashSet<usize>,
+    reveal: &mut Option<usize>,
 ) {
     let node = tree.node(id);
     let f = filter.to_lowercase();
@@ -459,18 +1329,17 @@ fn show_tree_node(
         return;
     }
 
-    ui.horizontal(|ui| {
+    // 可用字符数随缩进递减，超长名称截断为省略号，防止行宽溢出面板
+    let max_chars =
+        ((ui.available_width() - depth as f32 * 14.0 - 150.0) / 13.0).clamp(8.0, 80.0) as usize;
+
+    let row = ui.horizontal(|ui| {
         ui.add_space(depth as f32 * 14.0);
         let has_children = !node.children.is_empty();
         let is_expanded = expanded.contains(&id) || !f.is_empty();
         if has_children {
-            let arrow = if is_expanded { "▾" } else { "▸" };
-            if ui
-                .selectable_label(false, arrow)
-                .interact(egui::Sense::click())
-                .clicked()
-                && f.is_empty()
-            {
+            let arrow = paint_arrow(ui, is_expanded);
+            if arrow.clicked() && f.is_empty() {
                 if is_expanded {
                     expanded.remove(&id);
                 } else {
@@ -478,17 +1347,18 @@ fn show_tree_node(
                 }
             }
         } else {
-            ui.add_space(18.0);
+            ui.add_space(16.0);
         }
+        paint_folder_icon(ui);
 
         let label = if id == tree.root {
             node.path.to_string_lossy().into_owned()
         } else {
-            node.name.clone()
+            ellipsize(&node.name, max_chars)
         };
         let is_sel = *selected == Some(id);
         let is_view = *view_root == id;
-        let text = egui::RichText::new(format!("📁 {}", label)).size(12.5);
+        let text = egui::RichText::new(label).size(12.5);
         let text = if is_view {
             text.color(egui::Color32::LIGHT_BLUE).strong()
         } else {
@@ -496,6 +1366,7 @@ fn show_tree_node(
         };
         let resp = ui.selectable_label(is_sel, text);
         resp.clone().on_hover_text(node.path.to_string_lossy());
+        resp.clone().context_menu(|ui| node_context_menu(ui, &node.path));
         if resp.double_clicked() {
             *selected = Some(id);
             *view_root = id;
@@ -515,13 +1386,29 @@ fn show_tree_node(
         });
     });
 
+    // 树图点击定位：滚动到对应行（仅一次）
+    if *reveal == Some(id) {
+        ui.scroll_to_rect(row.response.rect, Some(egui::Align::Center));
+        *reveal = None;
+    }
+
     let show_children = expanded.contains(&id) || !f.is_empty();
     if show_children {
         // 按大小降序
         let mut children = node.children.clone();
         children.sort_by_key(|&c| std::cmp::Reverse(tree.node(c).size));
         for child in children {
-            show_tree_node(ui, tree, child, depth + 1, filter, selected, view_root, expanded);
+            show_tree_node(
+                ui,
+                tree,
+                child,
+                depth + 1,
+                filter,
+                selected,
+                view_root,
+                expanded,
+                reveal,
+            );
         }
     }
 }
@@ -533,64 +1420,171 @@ fn subtree_matches(tree: &Tree, id: usize, f: &str) -> bool {
     })
 }
 
-/// 树图渲染：递归布局 + 绘制 + 交互。
-fn paint_treemap(ui: &mut egui::Ui, tree: &Tree, root: usize, selected: &mut Option<usize>) {
+/// 画展开/收起小三角（不依赖字体字形，避免缺字符显示为方框）。
+fn paint_arrow(ui: &mut egui::Ui, expanded: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(16.0, 14.0), egui::Sense::click());
+    let c = rect.center();
+    let pts = if expanded {
+        vec![
+            c + egui::vec2(-4.5, -2.0),
+            c + egui::vec2(4.5, -2.0),
+            c + egui::vec2(0.0, 3.5),
+        ]
+    } else {
+        vec![
+            c + egui::vec2(-2.0, -4.5),
+            c + egui::vec2(-2.0, 4.5),
+            c + egui::vec2(3.5, 0.0),
+        ]
+    };
+    let color = if resp.hovered() {
+        ui.visuals().strong_text_color()
+    } else {
+        ui.visuals().weak_text_color()
+    };
+    ui.painter()
+        .add(egui::Shape::convex_polygon(pts, color, egui::Stroke::NONE));
+    resp
+}
+
+/// 画一个小文件夹图标（微软雅黑没有 emoji 字形，📁 会渲染成怪符号）。
+fn paint_folder_icon(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 14.0), egui::Sense::hover());
+    let p = ui.painter();
+    let dark = ui.visuals().dark_mode;
+    let (tab_c, body_c) = if dark {
+        (
+            egui::Color32::from_rgb(0xb8, 0x8a, 0x3d),
+            egui::Color32::from_rgb(0xd4, 0xa7, 0x4e),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(0xd9, 0xa4, 0x41),
+            egui::Color32::from_rgb(0xec, 0xc2, 0x6b),
+        )
+    };
+    let tab = egui::Rect::from_min_size(rect.min + egui::vec2(1.0, 2.0), egui::vec2(6.5, 4.0));
+    let body = egui::Rect::from_min_size(rect.min + egui::vec2(1.0, 5.0), egui::vec2(14.0, 8.0));
+    p.rect_filled(tab, 1.5, tab_c);
+    p.rect_filled(body, 1.5, body_c);
+    ui.add_space(2.0);
+}
+
+/// 超长名称截断为省略号（按字符数，CJK 与 ASCII 均按 1 计）。
+fn ellipsize(name: &str, max_chars: usize) -> String {
+    if name.chars().count() <= max_chars {
+        name.to_owned()
+    } else {
+        let head: String = name.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+/// CSV 字段转义：含逗号/引号/换行时加引号并双写内部引号。
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_owned()
+    }
+}
+
+/// 目录节点右键菜单：打开位置 / 复制路径。
+fn node_context_menu(ui: &mut egui::Ui, path: &std::path::Path) {
+    if ui.button("📂 在资源管理器中打开").clicked() {
+        let p = path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("explorer.exe").arg(&p).spawn();
+        });
+        ui.close_menu();
+    }
+    if ui.button("📋 复制路径").clicked() {
+        ui.ctx().copy_text(path.to_string_lossy().into_owned());
+        ui.close_menu();
+    }
+}
+
+/// 数据指纹：视角 / 节点数 / 根大小（不含画布尺寸，尺寸变化走防抖）。
+fn data_key(tree: &Tree, root: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut h);
+    tree.nodes.len().hash(&mut h);
+    tree.node(tree.root).size.hash(&mut h);
+    h.finish()
+}
+
+/// 树图渲染：布局结果按指纹缓存，命中时只做绘制 + 交互。
+/// 重建策略：数据/视角变化立即重建（扫描中限频 500ms）；
+/// 仅画布尺寸变化（最大化/拖边框）防抖 120ms，过渡帧沿用旧布局。
+#[allow(clippy::too_many_arguments)]
+fn paint_treemap(
+    ui: &mut egui::Ui,
+    tree: &Tree,
+    root: usize,
+    selected: &mut Option<usize>,
+    cache: &mut Option<LayoutCache>,
+    kind: TreeKind,
+    scanning: bool,
+) {
     let avail = ui.available_size();
     let (rect, _resp) = ui.allocate_exact_size(avail, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let base = treemap::Rect::new(rect.left(), rect.top(), rect.width(), rect.height());
 
-    paint_node(&painter, ui, tree, root, base, 0, selected);
-}
-
-fn paint_node(
-    painter: &egui::Painter,
-    ui: &egui::Ui,
-    tree: &Tree,
-    id: usize,
-    rect: treemap::Rect,
-    depth: usize,
-    selected: &mut Option<usize>,
-) {
-    let node = tree.node(id);
-    let egui_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.x, rect.y),
-        egui::vec2(rect.w, rect.h),
-    );
-    if egui_rect.width() < 2.0 || egui_rect.height() < 2.0 {
-        return;
+    let dkey = data_key(tree, root);
+    let (w_bits, h_bits) = (base.w.to_bits(), base.h.to_bits());
+    let rebuild = match cache.as_ref() {
+        None => true,
+        Some(c) if c.data_key != dkey => {
+            // 数据/视角变化：扫描中限频，避免拖慢下拉菜单等交互
+            !(scanning && c.built.elapsed() < std::time::Duration::from_millis(500))
+        }
+        Some(c) if c.w_bits != w_bits || c.h_bits != h_bits => {
+            // 仅尺寸变化：防抖，resize 结束后补一帧重算
+            if c.built.elapsed() < std::time::Duration::from_millis(120) {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(120));
+                false
+            } else {
+                true
+            }
+        }
+        Some(_) => false,
+    };
+    if rebuild {
+        let mut list = Vec::new();
+        build_paint_list(tree, root, base, 0, &mut list);
+        *cache = Some(LayoutCache {
+            data_key: dkey,
+            w_bits,
+            h_bits,
+            built: Instant::now(),
+            list,
+        });
     }
+    let list = &cache.as_ref().unwrap().list;
 
-    if node.children.is_empty() {
-        // 叶子目录：按所属一级目录着色并压暗
-        let color = color_for(tree, id).gamma_multiply(1.0 - (depth.min(6) as f32) * 0.09);
-        painter.rect_filled(egui_rect, 0.0, color);
-        return;
-    }
+    for item in list {
+        if item.leaf_overlay {
+            // 叶子覆盖层 / 空目录：纯填充，无交互
+            let color = if item.id == usize::MAX {
+                egui::Color32::DARK_GRAY
+            } else {
+                color_for(tree, item.id)
+                    .gamma_multiply(1.0 - (item.depth.min(6) as f32) * 0.09)
+            };
+            painter.rect_filled(item.rect, 0.0, color);
+            continue;
+        }
 
-    let mut items: Vec<(usize, u64)> = node
-        .children
-        .iter()
-        .map(|&c| (c, tree.node(c).size))
-        .filter(|(_, s)| *s > 0)
-        .collect();
-    if items.is_empty() {
-        painter.rect_filled(egui_rect, 0.0, egui::Color32::DARK_GRAY);
-        return;
-    }
-    items.sort_by_key(|&(_, s)| std::cmp::Reverse(s));
+        let child = tree.node(item.id);
+        let c_egui = item.rect;
+        let depth = item.depth;
 
-    let layout = treemap::squarify(&items, rect);
-    for (child_id, child_rect) in layout {
-        let child = tree.node(child_id);
-        let c_egui = egui::Rect::from_min_size(
-            egui::pos2(child_rect.x, child_rect.y),
-            egui::vec2(child_rect.w, child_rect.h),
-        );
-
-        let is_sel = *selected == Some(child_id);
-        let color = color_for(tree, child_id)
-            .gamma_multiply(1.0 - (depth.min(5) as f32) * 0.10);
+        let is_sel = *selected == Some(item.id);
+        let color =
+            color_for(tree, item.id).gamma_multiply(1.0 - (depth.min(5) as f32) * 0.10);
         painter.rect_filled(c_egui, 0.0, color);
         let stroke_color = if is_sel {
             egui::Color32::WHITE
@@ -622,23 +1616,105 @@ fn paint_node(
             }
         }
 
+        // 细条块不建交互对象（省 Response 开销，热点帧数千个矩形时差距明显）
+        if c_egui.width() < 6.0 || c_egui.height() < 6.0 {
+            continue;
+        }
+
         // 悬浮明细 + 点击交互
-        let resp = ui.interact(c_egui, egui::Id::new(("tm", child_id)), egui::Sense::click());
+        let resp = ui.interact(c_egui, egui::Id::new(("tm", item.id)), egui::Sense::click());
+        if kind == TreeKind::Dirs {
+            resp.context_menu(|ui| node_context_menu(ui, &child.path));
+        }
         let resp = resp.on_hover_text(format!(
-            "{} — {}（{} 个文件）\n{}",
+            "{} — {}（{} 个文件）",
             child.name,
             fmt_size(child.size),
             child.files,
-            child.path.to_string_lossy(),
         ));
-        if resp.double_clicked() && !child.children.is_empty() {
-            // 下钻（通知外层改 view_root —— 通过 selected 中转）
-            *selected = Some(child_id);
-            set_view_root(ui, child_id);
-        } else if resp.clicked() {
-            *selected = Some(child_id);
+        match kind {
+            TreeKind::Dirs => {
+                if resp.double_clicked() && !child.children.is_empty() {
+                    // 下钻（通知外层改 view_root —— 通过 selected 中转）
+                    *selected = Some(item.id);
+                    set_view_root(ui, item.id);
+                } else if resp.clicked() {
+                    *selected = Some(item.id);
+                    // 通知目录树展开祖先并滚动定位
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(egui::Id::new("reveal_node"), item.id));
+                }
+            }
+            TreeKind::Types => {
+                if resp.double_clicked()
+                    && child.children.is_empty()
+                    && child.name.starts_with('.')
+                {
+                    // 双击扩展名 → 切回目录模式并筛选
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(egui::Id::new("type_ext_filter"), child.name.clone()));
+                } else if resp.clicked() {
+                    *selected = Some(item.id);
+                }
+            }
         }
+    }
+}
 
+/// 递归计算树图布局，产出扁平绘制列表（供缓存）。
+fn build_paint_list(
+    tree: &Tree,
+    id: usize,
+    rect: treemap::Rect,
+    depth: usize,
+    out: &mut Vec<PaintItem>,
+) {
+    let node = tree.node(id);
+    let to_egui = |r: &treemap::Rect| {
+        egui::Rect::from_min_size(egui::pos2(r.x, r.y), egui::vec2(r.w, r.h))
+    };
+    let egui_rect = to_egui(&rect);
+    if egui_rect.width() < 2.0 || egui_rect.height() < 2.0 {
+        return;
+    }
+
+    if node.children.is_empty() {
+        // 叶子目录：覆盖一层压暗填充
+        out.push(PaintItem {
+            id,
+            rect: egui_rect,
+            depth,
+            leaf_overlay: true,
+        });
+        return;
+    }
+
+    let mut items: Vec<(usize, u64)> = node
+        .children
+        .iter()
+        .map(|&c| (c, tree.node(c).size))
+        .filter(|(_, s)| *s > 0)
+        .collect();
+    if items.is_empty() {
+        // 全部为零大小：灰色填充（id = usize::MAX 作为哨兵）
+        out.push(PaintItem {
+            id: usize::MAX,
+            rect: egui_rect,
+            depth,
+            leaf_overlay: true,
+        });
+        return;
+    }
+    items.sort_by_key(|&(_, s)| std::cmp::Reverse(s));
+
+    let layout = treemap::squarify(&items, rect);
+    for (child_id, child_rect) in layout {
+        out.push(PaintItem {
+            id: child_id,
+            rect: to_egui(&child_rect),
+            depth,
+            leaf_overlay: false,
+        });
         // 递归（留出描边间隙）
         let inset = treemap::Rect::new(
             child_rect.x + 1.0,
@@ -646,7 +1722,7 @@ fn paint_node(
             (child_rect.w - 2.0).max(0.0),
             (child_rect.h - 2.0).max(0.0),
         );
-        paint_node(painter, ui, tree, child_id, inset, depth + 1, selected);
+        build_paint_list(tree, child_id, inset, depth + 1, out);
     }
 }
 
@@ -659,4 +1735,95 @@ fn set_view_root(ui: &egui::Ui, id: usize) {
 fn color_for(tree: &Tree, id: usize) -> egui::Color32 {
     let top = tree.top_level(id);
     PALETTE[top % PALETTE.len()]
+}
+
+/// 扩展名 → 类型类别。
+fn category_of(ext: &str) -> &'static str {
+    match ext {
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tif" | "tiff"
+        | "heic" | "raw" | "psd" => "图片",
+        "mp4" | "mkv" | "avi" | "mov" | "wmv" | "flv" | "webm" | "m2ts" | "rmvb" => "视频",
+        "mp3" | "flac" | "wav" | "aac" | "ogg" | "wma" | "m4a" | "ape" => "音频",
+        "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "pdf" | "txt" | "md" | "epub"
+        | "csv" => "文档",
+        "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "iso" | "img" | "wim" => "压缩/镜像",
+        "exe" | "dll" | "msi" | "sys" | "com" | "bat" | "ps1" => "程序",
+        "rs" | "py" | "js" | "ts" | "jsx" | "tsx" | "java" | "c" | "cpp" | "h" | "hpp" | "go"
+        | "cs" | "json" | "xml" | "yaml" | "yml" | "toml" | "html" | "css" | "sql" | "sh" => {
+            "代码/配置"
+        }
+        "(无扩展名)" => "(无扩展名)",
+        _ => "其他",
+    }
+}
+
+/// 由扩展名统计合成一棵二级树：根 → 类型类别 → 扩展名，供"按文件类型"树图使用。
+/// 合成节点没有真实路径（path 为空），交互上不支持打开位置/下钻。
+fn build_type_tree(ext_stats: &[(String, u64, u64)], root_name: String) -> Tree {
+    let mut tree = Tree::default();
+    tree.root = 0;
+    tree.nodes.push(model::DirNode {
+        name: root_name,
+        path: PathBuf::new(),
+        size: 0,
+        files: 0,
+        parent: 0,
+        children: Vec::new(),
+        ext_own: Vec::new(),
+    });
+
+    // 按类别聚合
+    let mut groups: std::collections::HashMap<&'static str, Vec<(String, u64, u64)>> =
+        std::collections::HashMap::new();
+    for (ext, count, bytes) in ext_stats {
+        groups
+            .entry(category_of(ext))
+            .or_default()
+            .push((ext.clone(), *count, *bytes));
+    }
+    let mut cats: Vec<(&'static str, u64, u64, Vec<(String, u64, u64)>)> = groups
+        .into_iter()
+        .map(|(cat, items)| {
+            let bytes = items.iter().map(|i| i.2).sum();
+            let count = items.iter().map(|i| i.1).sum();
+            (cat, bytes, count, items)
+        })
+        .collect();
+    cats.sort_by_key(|c| std::cmp::Reverse(c.1));
+
+    for (cat, bytes, count, mut items) in cats {
+        items.sort_by_key(|i| std::cmp::Reverse(i.2));
+        let cat_id = tree.nodes.len();
+        tree.nodes.push(model::DirNode {
+            name: cat.to_owned(),
+            path: PathBuf::new(),
+            size: bytes,
+            files: count,
+            parent: 0,
+            children: Vec::with_capacity(items.len()),
+            ext_own: Vec::new(),
+        });
+        tree.nodes[0].children.push(cat_id);
+        tree.nodes[0].size += bytes;
+        tree.nodes[0].files += count;
+        for (ext, count, bytes) in items {
+            let display = if ext == "(无扩展名)" {
+                ext
+            } else {
+                format!(".{ext}")
+            };
+            let eid = tree.nodes.len();
+            tree.nodes.push(model::DirNode {
+                name: display,
+                path: PathBuf::new(),
+                size: bytes,
+                files: count,
+                parent: cat_id,
+                children: Vec::new(),
+                ext_own: Vec::new(),
+            });
+            tree.nodes[cat_id].children.push(eid);
+        }
+    }
+    tree
 }

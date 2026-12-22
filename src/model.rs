@@ -10,6 +10,8 @@ pub struct DirNode {
     pub files: u64,
     pub parent: usize,
     pub children: Vec<usize>,
+    /// 直属文件的扩展名分布：(扩展名 id, 文件数, 字节)，id 由 ScanCounter 分配。
+    pub ext_own: Vec<(u32, u64, u64)>,
 }
 
 #[derive(Debug, Default)]

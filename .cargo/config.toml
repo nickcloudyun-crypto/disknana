@@ -2,3 +2,9 @@
 # 使用 rust-mingw 自带的 GNU 工具链链接，开箱即用。
 [build]
 target = "x86_64-pc-windows-gnu"
+
+#  crates.io 国内镜像（官方源跨境带宽极低）
+[source.crates-io]
+replace-with = "rsproxy-sparse"
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"

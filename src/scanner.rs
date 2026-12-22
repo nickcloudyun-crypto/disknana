@@ -1,19 +1,25 @@
 //! 扫描引擎：并行目录遍历 + 流式结果。
 //!
 //! - 大小口径：默认使用 `DirEntry` 缓存元数据中的逻辑大小（零额外系统调用）；
-//!   「实际占用」口径（压缩/稀疏/OneDrive）为后续可选模式；
+//!   「实际占用」口径（压缩/稀疏/OneDrive）仅对大文件榜逐文件查询；
 //! - 多线程：rayon 并行处理子目录；
 //! - 流式：一级子目录扫完一个发送一个，UI 增量渲染，无需等待全量完成；
 //! - 跳过规则：回收站、系统卷信息、页面文件、休眠文件、符号链接与 reparse point；
-//! - 无法访问的目录计入 `inaccessible`，不中断整体扫描。
+//! - 无法访问的目录计入 `inaccessible`，不中断整体扫描；
+//! - 每个目录节点附带直属文件的扩展名分布（`ext_own`），用于类型分布查询。
 
 use rayon::prelude::*;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 
 use crate::model::{DirNode, Tree};
+
+/// 大文件榜保留的条目数。
+pub const TOP_FILES_N: usize = 100;
 
 /// 默认跳过的系统目录/文件。
 const SKIP_NAMES: [&str; 6] = [
@@ -32,6 +38,14 @@ pub struct ScanCounter {
     pub bytes: AtomicU64,
     pub dirs: AtomicU64,
     pub inaccessible: AtomicU64,
+    /// 大文件榜：最小堆（堆顶为榜内最小文件），容量 TOP_FILES_N。
+    pub top_files: Mutex<BinaryHeap<Reverse<(u64, PathBuf)>>>,
+    /// 榜内最小文件大小：低于它的文件无锁直接拒绝，避免每文件分配 PathBuf。
+    pub top_min: AtomicU64,
+    /// 扩展名统计：扩展名（小写、无点）→（文件数, 字节数）。
+    pub ext_stats: Mutex<HashMap<String, (u64, u64)>>,
+    /// 扩展名 interner：扩展名 → 紧凑 id（供目录节点的 ext_own 引用）。
+    pub ext_ids: Mutex<HashMap<String, u32>>,
 }
 
 impl ScanCounter {
@@ -39,6 +53,90 @@ impl ScanCounter {
         self.files.fetch_add(1, Ordering::Relaxed);
         self.bytes.fetch_add(size, Ordering::Relaxed);
     }
+
+    /// 文件入大文件榜（仅当超过当前榜内最小值时才加锁）。
+    pub fn observe_file(&self, path: &Path, size: u64) {
+        if size < self.top_min.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut heap = self.top_files.lock().unwrap();
+        heap.push(Reverse((size, path.to_path_buf())));
+        if heap.len() > TOP_FILES_N {
+            heap.pop();
+        }
+        let min = heap.peek().map(|r| (r.0).0).unwrap_or(0);
+        self.top_min.store(min, Ordering::Relaxed);
+    }
+
+    /// 合并一个目录的本地扩展名统计（每目录一次锁，避免每文件加锁）。
+    pub fn merge_ext(&self, local: HashMap<String, (u64, u64)>) {
+        if local.is_empty() {
+            return;
+        }
+        let mut stats = self.ext_stats.lock().unwrap();
+        for (ext, (count, bytes)) in local {
+            let e = stats.entry(ext).or_default();
+            e.0 += count;
+            e.1 += bytes;
+        }
+    }
+
+    /// 批量并入大文件候选（MFT 扫描结束时一次性合并）。
+    pub fn merge_top_files(&self, items: Vec<(u64, PathBuf)>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut heap = self.top_files.lock().unwrap();
+        for (size, path) in items {
+            heap.push(Reverse((size, path)));
+            if heap.len() > TOP_FILES_N {
+                heap.pop();
+            }
+        }
+        let min = heap.peek().map(|r| (r.0).0).unwrap_or(0);
+        self.top_min.store(min, Ordering::Relaxed);
+    }
+
+    /// 把一个目录的本地扩展名统计转成 (id, 文件数, 字节) 列表（一次锁完成 intern）。
+    pub fn intern_exts(&self, local: &HashMap<String, (u64, u64)>) -> Vec<(u32, u64, u64)> {
+        if local.is_empty() {
+            return Vec::new();
+        }
+        let mut ids = self.ext_ids.lock().unwrap();
+        local
+            .iter()
+            .map(|(ext, (c, b))| {
+                let next = ids.len() as u32;
+                let id = *ids.entry(ext.clone()).or_insert(next);
+                (id, *c, *b)
+            })
+            .collect()
+    }
+
+    /// 批量 intern（MFT 结束合并用），返回与 names 同序的全局 id 列表。
+    pub fn intern_names(&self, names: &[String]) -> Vec<u32> {
+        let mut ids = self.ext_ids.lock().unwrap();
+        names
+            .iter()
+            .map(|name| {
+                let next = ids.len() as u32;
+                *ids.entry(name.clone()).or_insert(next)
+            })
+            .collect()
+    }
+
+    /// 查扩展名 id（类型分布查询用）。
+    pub fn ext_id_of(&self, ext: &str) -> Option<u32> {
+        self.ext_ids.lock().unwrap().get(ext).copied()
+    }
+}
+
+/// 从文件名提取统计用扩展名（小写）；无扩展名归为 "(无扩展名)"。
+pub fn ext_key(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_else(|| "(无扩展名)".to_owned())
 }
 
 pub struct DriveInfo {
@@ -81,6 +179,8 @@ pub struct RawNode {
     pub size: u64,
     pub files: u64,
     pub children: Vec<RawNode>,
+    /// 直属文件的扩展名分布：(扩展名 id, 文件数, 字节)。
+    pub ext_own: Vec<(u32, u64, u64)>,
 }
 
 /// 流式扫描消息。
@@ -101,9 +201,11 @@ pub fn scan(root: PathBuf, cancel: &AtomicBool, counter: &ScanCounter, tx: &mpsc
         size: 0,
         files: 0,
         children: Vec::new(),
+        ext_own: Vec::new(),
     };
 
     let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut local_ext: HashMap<String, (u64, u64)> = HashMap::new();
     match fs::read_dir(&root) {
         Ok(entries) => {
             for entry in entries.flatten() {
@@ -116,6 +218,12 @@ pub fn scan(root: PathBuf, cancel: &AtomicBool, counter: &ScanCounter, tx: &mpsc
                             root_raw.size += size;
                             root_raw.files += 1;
                             counter.add_file(size);
+                            counter.observe_file(&p, size);
+                            let e = local_ext
+                                .entry(ext_key(&entry.file_name().to_string_lossy()))
+                                .or_default();
+                            e.0 += 1;
+                            e.1 += size;
                         }
                         None => subdirs.push(p),
                     }
@@ -126,6 +234,8 @@ pub fn scan(root: PathBuf, cancel: &AtomicBool, counter: &ScanCounter, tx: &mpsc
             counter.inaccessible.fetch_add(1, Ordering::Relaxed);
         }
     }
+    root_raw.ext_own = counter.intern_exts(&local_ext);
+    counter.merge_ext(local_ext);
     let _ = tx.send(ScanMsg::Root(root_raw));
 
     // 并行扫描子目录，完成一个发送一个
@@ -136,12 +246,17 @@ pub fn scan(root: PathBuf, cancel: &AtomicBool, counter: &ScanCounter, tx: &mpsc
     let _ = tx.send(ScanMsg::Done);
 }
 
+/// 目录/文件是否应跳过（供 MFT 扫描复用）。
+pub(crate) fn should_skip(name: &str) -> bool {
+    SKIP_NAMES.contains(&name)
+}
+
 /// 判定条目类型：跳过/文件(返回大小)/目录(待递归)。
 /// 返回 `Some((path, None))` = 子目录，`Some((path, Some(size)))` = 文件。
 fn classify(entry: &fs::DirEntry) -> Option<(PathBuf, Option<u64>)> {
     let name = entry.file_name();
     let name = name.to_string_lossy();
-    if SKIP_NAMES.contains(&name.as_ref()) {
+    if should_skip(&name) {
         return None;
     }
     let file_type = entry.file_type().ok()?;
@@ -173,6 +288,7 @@ pub fn append_tree(tree: &mut Tree, raw: RawNode, parent: usize) -> usize {
         files: raw.files,
         parent,
         children: Vec::with_capacity(raw.children.len()),
+        ext_own: raw.ext_own,
     });
     for child in raw.children {
         let child_id = append_tree(tree, child, id);
@@ -192,6 +308,7 @@ fn scan_dir(path: &Path, cancel: &AtomicBool, counter: &ScanCounter) -> RawNode 
         size: 0,
         files: 0,
         children: Vec::new(),
+        ext_own: Vec::new(),
     };
 
     let entries = match fs::read_dir(path) {
@@ -203,6 +320,7 @@ fn scan_dir(path: &Path, cancel: &AtomicBool, counter: &ScanCounter) -> RawNode 
     };
 
     let mut subdirs: Vec<PathBuf> = Vec::new();
+    let mut local_ext: HashMap<String, (u64, u64)> = HashMap::new();
     for entry in entries.flatten() {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -213,11 +331,19 @@ fn scan_dir(path: &Path, cancel: &AtomicBool, counter: &ScanCounter) -> RawNode 
                     node.size += size;
                     node.files += 1;
                     counter.add_file(size);
+                    counter.observe_file(&p, size);
+                    let e = local_ext
+                        .entry(ext_key(&entry.file_name().to_string_lossy()))
+                        .or_default();
+                    e.0 += 1;
+                    e.1 += size;
                 }
                 None => subdirs.push(p),
             }
         }
     }
+    node.ext_own = counter.intern_exts(&local_ext);
+    counter.merge_ext(local_ext);
 
     counter.dirs.fetch_add(1, Ordering::Relaxed);
 
@@ -231,6 +357,27 @@ fn scan_dir(path: &Path, cancel: &AtomicBool, counter: &ScanCounter) -> RawNode 
     }
     node.children = children;
     node
+}
+
+/// 文件在磁盘上的实际分配大小（簇对齐，稀疏/压缩文件远小于逻辑大小）。
+/// 每个文件一次系统调用，只用于大文件榜这类小集合，不做全量统计。
+#[cfg(windows)]
+pub fn allocated_size(path: &Path) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+    let wide = to_wide(path);
+    let mut high: u32 = 0;
+    unsafe { SetLastError(0) };
+    let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+    if low == u32::MAX && unsafe { GetLastError() } != 0 {
+        return None;
+    }
+    Some(((high as u64) << 32) | low as u64)
+}
+
+#[cfg(not(windows))]
+pub fn allocated_size(_path: &Path) -> Option<u64> {
+    None
 }
 
 /// 将路径转为 `\\?\` 长路径形式，供 Win32 API 使用（突破 260 字符限制）。
