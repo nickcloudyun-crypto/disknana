@@ -1,9 +1,10 @@
 //! 应用归因：把目录树中的空间占用归属到具体应用。
 //!
 //! 数据来源（按可信度从高到低）：
-//! 1. 注册表卸载项（HKLM/HKCU 的 Uninstall 键）的 DisplayName + InstallLocation；
-//! 2. Program Files / Program Files (x86) 下未被注册表覆盖的一级目录 → 便携应用；
-//! 3. `AppData\Local|Roaming` 下的目录：名归一化后与已注册应用模糊匹配则合并，
+//! 1. 注册表卸载项（HKLM/HKCU 的 Uninstall 键）的 DisplayName + InstallLocation + DisplayIcon；
+//! 2. MSIX/商店应用：AppModel 仓库键的 PackageRootFolder + 数据目录合并；
+//! 3. Program Files / Program Files (x86) 下未被覆盖的一级目录 → 便携应用；
+//! 4. `AppData\Local|Roaming` 下的目录：名归一化后与已知应用模糊匹配则合并，
 //!    否则较大的单列（来源 "AppData"），零头归入“其他 AppData”。
 
 use std::collections::{HashMap, HashSet};
@@ -16,10 +17,12 @@ pub struct AppInfo {
     pub size: u64,
     pub files: u64,
     pub source: &'static str,
-    /// 置信度：高=注册表精确匹配；中=便携目录推断；低=AppData 启发式/未识别。
+    /// 置信度：高=注册表/商店精确匹配；中=便携目录推断；低=AppData 启发式/未识别。
     pub confidence: &'static str,
-    /// 对应目录树节点（用于点击定位），仅注册表/便携应用有。
+    /// 对应目录树节点（用于点击定位），仅注册表/商店/便携应用有。
     pub node: Option<usize>,
+    /// 图标来源（注册表 DisplayIcon，已展开环境变量），供 UI 提取 exe 图标。
+    pub icon_path: Option<PathBuf>,
 }
 
 /// 归一化名称：仅保留字母数字（含 CJK），全小写，用于模糊匹配。
@@ -36,9 +39,57 @@ fn path_key(p: &std::path::Path) -> String {
     s.trim_end_matches('\\').to_owned()
 }
 
-/// 读取注册表卸载项，返回 (显示名, 安装位置) 列表（安装位置可能为空字符串）。
+/// 展开路径中的常见环境变量（%SystemRoot% 等）。
+fn expand_env_vars(s: &str) -> String {
+    let mut out = s.to_owned();
+    for var in [
+        "SystemRoot",
+        "windir",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "LOCALAPPDATA",
+        "ProgramData",
+        "USERPROFILE",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            out = out.replace(&format!("%{var}%"), &val);
+        }
+    }
+    out
+}
+
+/// 解析注册表 DisplayIcon 值：去引号、去掉尾部 ",0" 图标索引、展开环境变量。
+fn parse_icon_path(raw: &str) -> Option<PathBuf> {
+    let s = raw.trim().trim_matches('"');
+    if s.is_empty() {
+        return None;
+    }
+    // 去掉 ",<index>" 后缀
+    let s = match s.rfind(',') {
+        Some(i) if s[i + 1..].trim().chars().all(|c| c.is_ascii_digit() || c == '-') => {
+            s[..i].trim().trim_matches('"')
+        }
+        _ => s,
+    };
+    let expanded = expand_env_vars(s);
+    let p = PathBuf::from(expanded);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+struct UninstallEntry {
+    name: String,
+    location: String,
+    icon: Option<PathBuf>,
+}
+
+/// 读取注册表卸载项（显示名 / 安装位置 / 图标路径）。
 #[cfg(windows)]
-fn read_uninstall_entries() -> Vec<(String, String)> {
+fn read_uninstall_entries() -> Vec<UninstallEntry> {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use winreg::RegKey;
 
@@ -70,14 +121,62 @@ fn read_uninstall_entries() -> Vec<(String, String)> {
                 continue;
             }
             let location: String = entry.get_value("InstallLocation").unwrap_or_default();
-            out.push((display, location));
+            let icon_raw: String = entry.get_value("DisplayIcon").unwrap_or_default();
+            out.push(UninstallEntry {
+                name: display,
+                location,
+                icon: parse_icon_path(&icon_raw),
+            });
         }
     }
     out
 }
 
 #[cfg(not(windows))]
-fn read_uninstall_entries() -> Vec<(String, String)> {
+fn read_uninstall_entries() -> Vec<UninstallEntry> {
+    Vec::new()
+}
+
+/// MSIX/商店应用：(显示名, 安装目录, PackageFamilyName)。
+/// 数据源：HKCU 的 AppModel 仓库键（无需管理员）。
+#[cfg(windows)]
+fn read_appx_packages() -> Vec<(String, String, String)> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let key = match RegKey::predef(HKEY_CURRENT_USER).open_subkey(
+        "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages",
+    ) {
+        Ok(k) => k,
+        Err(_) => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    for full_name in key.enum_keys().flatten() {
+        let Ok(entry) = key.open_subkey(&full_name) else {
+            continue;
+        };
+        let root: String = entry.get_value("PackageRootFolder").unwrap_or_default();
+        if root.is_empty() {
+            continue;
+        }
+        // PackageFullName = Name_Version_Arch_ResourceId_PublisherHash
+        let parts: Vec<&str> = full_name.split('_').collect();
+        let name = parts.first().unwrap_or(&"").to_string();
+        let pfn = if parts.len() >= 5 {
+            format!("{}_{}", parts[0], parts[4])
+        } else {
+            full_name.clone()
+        };
+        if name.is_empty() {
+            continue;
+        }
+        out.push((name, root, pfn));
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn read_appx_packages() -> Vec<(String, String, String)> {
     Vec::new()
 }
 
@@ -96,12 +195,11 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
     let mut claimed: HashSet<usize> = HashSet::new();
 
     // 1. 注册表卸载项：安装位置精确匹配树中节点
-    for (display, location) in &entries {
-        if location.is_empty() {
+    for e in &entries {
+        if e.location.is_empty() {
             continue;
         }
-        let loc = PathBuf::from(location);
-        let key = path_key(&loc);
+        let key = path_key(&PathBuf::from(&e.location));
         // 只归因当前扫描的盘
         if !key.starts_with(&root_path) {
             continue;
@@ -113,17 +211,60 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
             claimed.insert(id);
             let n = tree.node(id);
             apps.push(AppInfo {
-                name: display.clone(),
+                name: e.name.clone(),
                 size: n.size,
                 files: n.files,
                 source: "已安装",
                 confidence: "高",
                 node: Some(id),
+                icon_path: e.icon.clone(),
             });
         }
     }
 
-    // 2. Program Files 下未被认领的一级目录 → 便携应用
+    // 2. MSIX/商店应用：安装目录匹配 + 数据目录（Packages\<PFN>）合并
+    let localappdata = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    for (name, root, pfn) in read_appx_packages() {
+        let key = path_key(&PathBuf::from(&root));
+        if !key.starts_with(&root_path) {
+            continue;
+        }
+        let Some(&id) = by_path.get(&key) else {
+            continue;
+        };
+        if claimed.contains(&id) {
+            continue;
+        }
+        claimed.insert(id);
+        let n = tree.node(id);
+        let mut size = n.size;
+        let mut files = n.files;
+        // 数据目录：%LOCALAPPDATA%\Packages\<PFN>（仅当前用户）
+        if !localappdata.is_empty() {
+            let data = PathBuf::from(&localappdata).join("Packages").join(&pfn);
+            let data_key = path_key(&data);
+            if data_key.starts_with(&root_path) {
+                if let Some(&did) = by_path.get(&data_key) {
+                    if claimed.insert(did) {
+                        let dn = tree.node(did);
+                        size += dn.size;
+                        files += dn.files;
+                    }
+                }
+            }
+        }
+        apps.push(AppInfo {
+            name,
+            size,
+            files,
+            source: "商店应用",
+            confidence: "高",
+            node: Some(id),
+            icon_path: None,
+        });
+    }
+
+    // 3. Program Files 下未被认领的一级目录 → 便携应用
     for pf in ["Program Files", "Program Files (x86)"] {
         let pf_path = format!("{}\\{}", root_path, pf.to_lowercase());
         if let Some(&pf_id) = by_path.get(&pf_path) {
@@ -140,12 +281,13 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
                     source: "便携应用",
                     confidence: "中",
                     node: Some(child),
+                    icon_path: None,
                 });
             }
         }
     }
 
-    // 3. AppData\Local|Roaming 下一级目录：模糊匹配已注册应用，否则单列/汇总
+    // 4. AppData\Local|Roaming 下一级目录：模糊匹配已知应用，否则单列/汇总
     let mut norm_names: Vec<(String, usize)> = apps
         .iter()
         .enumerate()
@@ -159,6 +301,9 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
     const MIN_APPDATA_ENTRY: u64 = 512 * 1024 * 1024; // 低于 512MB 的未匹配项归入“其他”
 
     for (id, n) in tree.nodes.iter().enumerate() {
+        if claimed.contains(&id) {
+            continue;
+        }
         let parent = tree.node(n.parent);
         let pk = path_key(&parent.path);
         if !(pk.ends_with("\\appdata\\local") || pk.ends_with("\\appdata\\roaming")) {
@@ -186,6 +331,7 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
                     source: "AppData",
                     confidence: "低",
                     node: Some(id),
+                    icon_path: None,
                 });
             }
             None => {
@@ -202,6 +348,7 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
             source: "AppData",
             confidence: "低",
             node: None,
+            icon_path: None,
         });
     }
 

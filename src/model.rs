@@ -2,16 +2,36 @@
 
 use std::path::PathBuf;
 
+/// 大小口径：逻辑大小（文件长度之和）/ 实际占用（磁盘分配大小）。
+/// 实际占用仅 MFT 模式有区分；walker 模式下 alloc 等于逻辑大小。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SizeMetric {
+    Logical,
+    Allocated,
+}
+
 #[derive(Debug, Default)]
 pub struct DirNode {
     pub name: String,
     pub path: PathBuf,
     pub size: u64,
+    /// 实际占用（磁盘分配大小）子树和；walker 模式下等于 size。
+    pub alloc: u64,
     pub files: u64,
     pub parent: usize,
     pub children: Vec<usize>,
     /// 直属文件的扩展名分布：(扩展名 id, 文件数, 字节)，id 由 ScanCounter 分配。
     pub ext_own: Vec<(u32, u64, u64)>,
+}
+
+impl DirNode {
+    /// 按口径取大小。
+    pub fn metric_size(&self, m: SizeMetric) -> u64 {
+        match m {
+            SizeMetric::Logical => self.size,
+            SizeMetric::Allocated => self.alloc,
+        }
+    }
 }
 
 #[derive(Debug, Default)]

@@ -177,6 +177,8 @@ pub struct RawNode {
     pub name: String,
     pub path: PathBuf,
     pub size: u64,
+    /// 实际占用（磁盘分配大小）；walker 模式下等于逻辑大小。
+    pub alloc: u64,
     pub files: u64,
     pub children: Vec<RawNode>,
     /// 直属文件的扩展名分布：(扩展名 id, 文件数, 字节)。
@@ -205,6 +207,7 @@ pub fn scan(
         name: root.to_string_lossy().into_owned(),
         path: root.clone(),
         size: 0,
+        alloc: 0,
         files: 0,
         children: Vec::new(),
         ext_own: Vec::new(),
@@ -222,6 +225,7 @@ pub fn scan(
                     match size {
                         Some(size) => {
                             root_raw.size += size;
+                            root_raw.alloc += size;
                             root_raw.files += 1;
                             counter.add_file(size);
                             counter.observe_file(&p, size);
@@ -295,6 +299,7 @@ pub fn append_tree(tree: &mut Tree, raw: RawNode, parent: usize) -> usize {
         name: raw.name,
         path: raw.path,
         size: raw.size,
+        alloc: raw.alloc,
         files: raw.files,
         parent,
         children: Vec::with_capacity(raw.children.len()),
@@ -321,6 +326,7 @@ fn scan_dir(
         name,
         path: path.to_path_buf(),
         size: 0,
+        alloc: 0,
         files: 0,
         children: Vec::new(),
         ext_own: Vec::new(),
@@ -344,6 +350,7 @@ fn scan_dir(
             match size {
                 Some(size) => {
                     node.size += size;
+                    node.alloc += size;
                     node.files += 1;
                     counter.add_file(size);
                     counter.observe_file(&p, size);
@@ -368,6 +375,7 @@ fn scan_dir(
         .collect();
     for child in &children {
         node.size += child.size;
+        node.alloc += child.alloc;
         node.files += child.files;
     }
     node.children = children;
@@ -409,7 +417,7 @@ fn to_wide(path: &Path) -> Vec<u16> {
 
 /// 判断路径是否为 reparse point（junction / symlink / mount point）。
 #[cfg(windows)]
-fn is_reparse_point(path: &Path) -> bool {
+pub(crate) fn is_reparse_point(path: &Path) -> bool {
     use windows_sys::Win32::Storage::FileSystem::GetFileAttributesW;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     const INVALID: u32 = 0xFFFF_FFFF;

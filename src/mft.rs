@@ -120,6 +120,8 @@ pub struct FileRecord {
     pub is_reparse: bool,
     /// 逻辑大小（未命名 $DATA 流的内容长度）。
     pub size: u64,
+    /// 磁盘分配大小（非驻留 $DATA 的已分配簇字节数；驻留数据内嵌于记录，计 0）。
+    pub alloc: u64,
 }
 
 /// 解析单条 MFT 记录（调用前需先 apply_fixup）。
@@ -196,10 +198,15 @@ pub fn parse_record(record: &[u8]) -> Option<FileRecord> {
                     let real =
                         u64::from_le_bytes(record[pos + 0x30..pos + 0x38].try_into().ok()?);
                     out.size += real;
+                    // 0x28 = 已分配簇字节数（稀疏/压缩文件 < 逻辑大小）
+                    let alloc =
+                        u64::from_le_bytes(record[pos + 0x28..pos + 0x30].try_into().ok()?);
+                    out.alloc += alloc;
                 } else {
                     let content_len =
                         u32::from_le_bytes(record[pos + 0x10..pos + 0x14].try_into().ok()?);
                     out.size += content_len as u64;
+                    // 驻留数据内嵌在 MFT 记录中，不额外占簇
                 }
             }
         }
@@ -223,6 +230,7 @@ struct DirEntry {
     name: String,
     parent: u64,
     own_size: u64,
+    own_alloc: u64,
     own_files: u64,
 }
 
@@ -332,7 +340,8 @@ fn scan_inner(
     // 3. 流式读取 MFT 记录：目录入表，文件大小/数量直接累加到父目录
     //    （文件可能先于其父目录出现，暂存到 pending，最后补记）。
     let mut dirs: HashMap<u64, DirEntry> = HashMap::new();
-    let mut pending: HashMap<u64, (u64, u64)> = HashMap::new();
+    // 父目录记录号 → (直属文件逻辑大小, 分配大小, 文件数)，用于文件先于父目录出现的情况
+    let mut pending: HashMap<u64, (u64, u64, u64)> = HashMap::new();
     // 扩展名统计与大文件候选（单线程本地收集，结束后一次性合并到 counter）
     let mut local_ext: HashMap<String, (u64, u64)> = HashMap::new();
     let mut local_top: BinaryHeap<Reverse<(u64, u64, String)>> = BinaryHeap::new();
@@ -372,24 +381,29 @@ fn scan_inner(
                                     name: rec.name,
                                     parent: rec.parent,
                                     own_size: 0,
+                                    own_alloc: 0,
                                     own_files: 0,
                                 },
                             );
                             // 补记先到的文件
-                            if let Some((s, n)) = pending.remove(&rec_index) {
-                                dirs.get_mut(&rec_index).unwrap().own_size += s;
-                                dirs.get_mut(&rec_index).unwrap().own_files += n;
+                            if let Some((s, a, n)) = pending.remove(&rec_index) {
+                                let d = dirs.get_mut(&rec_index).unwrap();
+                                d.own_size += s;
+                                d.own_alloc += a;
+                                d.own_files += n;
                             }
                         } else if !rec.is_dir {
                             match dirs.get_mut(&rec.parent) {
                                 Some(d) => {
                                     d.own_size += rec.size;
+                                    d.own_alloc += rec.alloc;
                                     d.own_files += 1;
                                 }
                                 None => {
                                     let e = pending.entry(rec.parent).or_default();
                                     e.0 += rec.size;
-                                    e.1 += 1;
+                                    e.1 += rec.alloc;
+                                    e.2 += 1;
                                 }
                             }
                             // 扩展名统计 + 大文件候选（含回收站等被树跳过的位置）
@@ -465,6 +479,7 @@ fn scan_inner(
         name: root_raw.name,
         path: root_raw.path,
         size: root_raw.size,
+        alloc: root_raw.alloc,
         files: root_raw.files,
         children: Vec::new(),
         ext_own: root_raw.ext_own,
@@ -537,6 +552,7 @@ fn build_tree(
             .unwrap_or_else(|| path.to_string_lossy().into_owned()),
         path: path.to_path_buf(),
         size: entry.map(|e| e.own_size).unwrap_or(0),
+        alloc: entry.map(|e| e.own_alloc).unwrap_or(0),
         files: entry.map(|e| e.own_files).unwrap_or(0),
         children: Vec::new(),
         ext_own: ext_by_dir.get(&rec_num).cloned().unwrap_or_default(),
@@ -560,6 +576,7 @@ fn build_tree(
                 &path.join(child_name),
             );
             node.size += child.size;
+            node.alloc += child.alloc;
             node.files += child.files;
             node.children.push(child);
         }

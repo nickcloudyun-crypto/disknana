@@ -10,20 +10,22 @@ mod attribution;
 mod clean;
 mod cli;
 mod config;
+mod dupes;
 mod history;
+mod icon;
 mod mft;
 mod model;
 mod scanner;
 mod treemap;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use eframe::egui;
-use model::{fmt_size, Tree};
+use model::{fmt_size, SizeMetric, Tree};
 use scanner::{list_drives, ScanCounter};
 
 /// 树图配色板（按一级目录着色）。
@@ -49,15 +51,17 @@ enum View {
     BigFiles,
     FileTypes,
     Apps,
+    Duplicates,
     Clean,
     Trend,
 }
 
-const VIEWS: [(View, &str); 6] = [
+const VIEWS: [(View, &str); 7] = [
     (View::Treemap, "🗺 树图"),
     (View::BigFiles, "📄 大文件"),
     (View::FileTypes, "🧩 文件类型"),
     (View::Apps, "📦 应用"),
+    (View::Duplicates, "🔁 重复"),
     (View::Clean, "🧹 清理"),
     (View::Trend, "📈 趋势"),
 ];
@@ -178,6 +182,16 @@ struct DisknanaApp {
     excludes_text: String,
     /// 是否显示排除规则设置窗口。
     show_excludes_win: bool,
+    /// 大小口径：逻辑大小 / 实际占用（后者仅 MFT 模式有区分）。
+    metric: SizeMetric,
+    /// 重复文件查找状态。
+    dup_running: bool,
+    dup_cancel: Arc<AtomicBool>,
+    dup_progress: Arc<dupes::DupProgress>,
+    dup_rx: Option<mpsc::Receiver<dupes::DupMsg>>,
+    dup_groups: Vec<dupes::DupGroup>,
+    /// 应用图标纹理缓存：图标路径 → 加载结果（None = 提取失败，不再重试）。
+    icon_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// 树图布局缓存；扫描中限频重建，窗口尺寸变化防抖重建。
     paint_cache: Option<LayoutCache>,
 }
@@ -237,6 +251,13 @@ impl DisknanaApp {
             app_filter: String::new(),
             excludes_text: config::load_excludes(),
             show_excludes_win: false,
+            metric: SizeMetric::Logical,
+            dup_running: false,
+            dup_cancel: Arc::new(AtomicBool::new(false)),
+            dup_progress: Arc::new(dupes::DupProgress::default()),
+            dup_rx: None,
+            dup_groups: Vec::new(),
+            icon_textures: HashMap::new(),
             paint_cache: None,
         };
         // 默认选中系统盘（通常为 C）。
@@ -578,6 +599,21 @@ impl DisknanaApp {
             );
         });
         let filter = self.app_filter.to_lowercase();
+        // 惰性提取应用图标（每路径只做一次，结果缓存；失败记 None 不再重试）
+        let icon_paths: Vec<PathBuf> = self
+            .apps
+            .iter()
+            .filter_map(|a| a.icon_path.clone())
+            .collect();
+        for p in icon_paths {
+            if !self.icon_textures.contains_key(&p) {
+                let tex = icon::extract_icon_rgba(&p).map(|img| {
+                    ui.ctx()
+                        .load_texture("app-icon", img, egui::TextureOptions::LINEAR)
+                });
+                self.icon_textures.insert(p, tex);
+            }
+        }
         let mut goto: Option<usize> = None;
         let mut open_loc: Option<usize> = None;
         let mut uninstall = false;
@@ -600,8 +636,21 @@ impl DisknanaApp {
                         })
                     {
                         let resp = ui
-                            .selectable_label(false, ellipsize(&app.name, 40))
-                            .on_hover_text(&app.name);
+                            .horizontal(|ui| {
+                                match app.icon_path.as_ref().and_then(|p| {
+                                    self.icon_textures.get(p).and_then(|t| t.as_ref())
+                                }) {
+                                    Some(tex) => {
+                                        ui.image((tex.id(), egui::vec2(16.0, 16.0)));
+                                    }
+                                    None => {
+                                        ui.add_space(20.0);
+                                    }
+                                }
+                                ui.selectable_label(false, ellipsize(&app.name, 40))
+                                    .on_hover_text(&app.name)
+                            })
+                            .inner;
                         if resp.clicked() {
                             goto = app.node;
                         }
@@ -900,6 +949,147 @@ impl DisknanaApp {
         rows
     }
 
+    /// 启动重复文件查找（后台线程：枚举 → 大小分组 → blake3 哈希）。
+    fn start_dupes(&mut self) {
+        if self.dup_running || self.drives.is_empty() {
+            return;
+        }
+        self.dup_cancel = Arc::new(AtomicBool::new(false));
+        self.dup_progress = Arc::new(dupes::DupProgress::default());
+        let root = PathBuf::from(format!("{}:\\", self.drives[self.drive_idx].letter));
+        let excludes = Arc::new(config::parse_excludes(&self.excludes_text));
+        let cancel = self.dup_cancel.clone();
+        let prog = self.dup_progress.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            dupes::find(root, excludes, cancel, prog, tx);
+        });
+        self.dup_rx = Some(rx);
+        self.dup_running = true;
+        self.dup_groups.clear();
+    }
+
+    /// 收取查重结果。
+    fn poll_dupes(&mut self) {
+        if !self.dup_running {
+            return;
+        }
+        let mut done = false;
+        if let Some(rx) = &self.dup_rx {
+            while let Ok(dupes::DupMsg::Done(groups)) = rx.try_recv() {
+                let wasted: u64 = groups.iter().map(|g| g.wasted()).sum();
+                self.status_msg = format!(
+                    "查重完成：{} 组重复，可释放 {}",
+                    groups.len(),
+                    fmt_size(wasted)
+                );
+                self.dup_groups = groups;
+                done = true;
+            }
+        }
+        if done {
+            self.dup_running = false;
+            self.dup_rx = None;
+        }
+    }
+
+    /// 重复文件视图。
+    fn show_dupes(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        let mut start = false;
+        ui.horizontal(|ui| {
+            if self.dup_running {
+                if ui.button("■ 停止").clicked() {
+                    self.dup_cancel.store(true, Ordering::Relaxed);
+                }
+                let stage = self.dup_progress.stage.load(Ordering::Relaxed);
+                if stage == 0 {
+                    ui.label("正在枚举文件…");
+                } else {
+                    let hashed = self.dup_progress.hashed_bytes.load(Ordering::Relaxed);
+                    let total = self.dup_progress.total_bytes.load(Ordering::Relaxed);
+                    let frac = if total > 0 {
+                        hashed as f32 / total as f32
+                    } else {
+                        0.0
+                    };
+                    let candidates = self.dup_progress.candidates.load(Ordering::Relaxed);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(240.0)
+                            .text(format!("哈希中 {} / {}", fmt_size(hashed), fmt_size(total))),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{} 个候选文件", candidates))
+                            .color(egui::Color32::GRAY)
+                            .size(11.0),
+                    );
+                }
+            } else {
+                if ui.button("🔁 开始查找重复文件").clicked() {
+                    start = true;
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "仅统计 ≥ {} 的文件；先按大小分组，再对同组计算 blake3 哈希",
+                        fmt_size(dupes::MIN_SIZE)
+                    ))
+                    .color(egui::Color32::GRAY)
+                    .size(11.0),
+                );
+            }
+        });
+        if start {
+            self.start_dupes();
+        }
+        ui.separator();
+
+        if self.dup_groups.is_empty() {
+            if !self.dup_running {
+                ui.centered_and_justified(|ui| {
+                    ui.label("点击「开始查找重复文件」");
+                });
+            }
+            return;
+        }
+        let total_wasted: u64 = self.dup_groups.iter().map(|g| g.wasted()).sum();
+        ui.label(
+            egui::RichText::new(format!(
+                "{} 组重复，共可释放 {}",
+                self.dup_groups.len(),
+                fmt_size(total_wasted)
+            ))
+            .strong(),
+        );
+        ui.add_space(4.0);
+        egui::ScrollArea::both()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                for group in &self.dup_groups {
+                    egui::CollapsingHeader::new(format!(
+                        "{} × {} 份 — 浪费 {}",
+                        fmt_size(group.size),
+                        group.paths.len(),
+                        fmt_size(group.wasted())
+                    ))
+                    .id_salt(&group.hash)
+                    .show(ui, |ui| {
+                        for path in &group.paths {
+                            let full = path.to_string_lossy().into_owned();
+                            let resp = ui
+                                .selectable_label(false, ellipsize(&full, 90))
+                                .on_hover_text(&full);
+                            resp.clone()
+                                .context_menu(|ui| node_context_menu(ui, path));
+                            if resp.clicked() {
+                                Self::reveal_in_explorer(path, true);
+                            }
+                        }
+                    });
+                }
+            });
+    }
+
     /// 把当前视图的数据导出为 CSV（UTF-8 带 BOM，Excel 可直接打开）。
     fn export_csv(&self) -> std::io::Result<PathBuf> {
         let docs = std::env::var_os("USERPROFILE")
@@ -917,17 +1107,19 @@ impl DisknanaApp {
         let mut out = String::new();
         let tag = match self.view {
             View::Treemap => {
-                out.push_str("路径,大小(字节),大小,文件数\n");
+                out.push_str("路径,大小(字节),大小,占用(字节),占用,文件数\n");
                 if let Some(tree) = &self.tree {
                     let mut children = tree.node(tree.root).children.clone();
                     children.sort_by_key(|&c| std::cmp::Reverse(tree.node(c).size));
                     for c in children {
                         let n = tree.node(c);
                         out.push_str(&format!(
-                            "{},{},{},{}\n",
+                            "{},{},{},{},{},{}\n",
                             csv_field(&n.path.to_string_lossy()),
                             n.size,
                             fmt_size(n.size),
+                            n.alloc,
+                            fmt_size(n.alloc),
                             n.files
                         ));
                     }
@@ -980,6 +1172,21 @@ impl DisknanaApp {
                 }
                 "apps"
             }
+            View::Duplicates => {
+                out.push_str("组哈希,大小(字节),大小,路径\n");
+                for group in &self.dup_groups {
+                    for path in &group.paths {
+                        out.push_str(&format!(
+                            "{},{},{},{}\n",
+                            group.hash,
+                            group.size,
+                            fmt_size(group.size),
+                            csv_field(&path.to_string_lossy())
+                        ));
+                    }
+                }
+                "dupes"
+            }
             View::Clean => {
                 out.push_str("项目,路径,可释放(字节),可释放\n");
                 for item in &self.clean_items {
@@ -1021,9 +1228,13 @@ impl DisknanaApp {
 impl eframe::App for DisknanaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
+        self.poll_dupes();
         if self.scanning {
             // 节流到约 10fps，避免满帧重绘拖慢交互
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if self.dup_running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
 
         // 树图双击下钻请求（由 paint_node 写入上下文）。
@@ -1123,6 +1334,36 @@ impl eframe::App for DisknanaApp {
                     });
                 if let Some(m) = picked_mode {
                     self.color_mode = m;
+                }
+
+                // 大小口径：逻辑大小 / 实际占用（实际占用仅 MFT 模式有区分）
+                let metric_text = match self.metric {
+                    SizeMetric::Logical => "逻辑大小",
+                    SizeMetric::Allocated => "实际占用",
+                };
+                let mut picked_metric: Option<SizeMetric> = None;
+                egui::ComboBox::from_id_salt("sizemetric")
+                    .selected_text(metric_text)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(self.metric == SizeMetric::Logical, "逻辑大小")
+                            .clicked()
+                        {
+                            picked_metric = Some(SizeMetric::Logical);
+                        }
+                        if ui
+                            .selectable_label(
+                                self.metric == SizeMetric::Allocated,
+                                "实际占用",
+                            )
+                            .on_hover_text("磁盘分配大小（簇对齐，稀疏/压缩文件更小）；需 MFT 模式，目录遍历下等于逻辑大小")
+                            .clicked()
+                        {
+                            picked_metric = Some(SizeMetric::Allocated);
+                        }
+                    });
+                if let Some(m) = picked_metric {
+                    self.metric = m;
                 }
 
                 ui.separator();
@@ -1242,7 +1483,7 @@ impl eframe::App for DisknanaApp {
                     ui.label(format!(
                         "已选: {} — {}（{} 个文件）",
                         n.name,
-                        fmt_size(n.size),
+                        fmt_size(n.metric_size(self.metric)),
                         n.files
                     ));
                     ui.separator();
@@ -1263,7 +1504,7 @@ impl eframe::App for DisknanaApp {
                         ui.label(
                             egui::RichText::new(format!(
                                 "总计 {} · {} 个文件 · 用时 {:.1}s · {}",
-                                fmt_size(r.size),
+                                fmt_size(r.metric_size(self.metric)),
                                 r.files,
                                 self.scan_secs,
                                 self.scan_mode
@@ -1295,13 +1536,16 @@ impl eframe::App for DisknanaApp {
                         view_root,
                         expanded,
                         reveal,
+                        metric,
                         ..
                     } = self;
+                    let metric = *metric;
                     egui::ScrollArea::both()
                         .auto_shrink([false; 2])
                         .show(ui, |ui| {
                             show_tree_node(
                                 ui, tree, root, 0, &filter, selected, view_root, expanded, reveal,
+                                metric,
                             );
                         });
                 } else {
@@ -1358,6 +1602,7 @@ impl eframe::App for DisknanaApp {
                                 &mut self.paint_cache,
                                 TreeKind::Dirs,
                                 self.scanning,
+                                self.metric,
                             );
                         } else {
                             ui.centered_and_justified(|ui| {
@@ -1378,6 +1623,7 @@ impl eframe::App for DisknanaApp {
                                 &mut self.paint_cache,
                                 TreeKind::Types,
                                 self.scanning,
+                                self.metric,
                             );
                         } else {
                             ui.centered_and_justified(|ui| {
@@ -1391,6 +1637,7 @@ impl eframe::App for DisknanaApp {
                 View::BigFiles => self.show_big_files(ui),
                 View::FileTypes => self.show_file_types(ui),
                 View::Apps => self.show_apps(ui),
+                View::Duplicates => self.show_dupes(ui),
                 View::Clean => self.show_clean(ui),
                 View::Trend => self.show_trend(ui),
             }
@@ -1437,6 +1684,7 @@ fn show_tree_node(
     view_root: &mut usize,
     expanded: &mut HashSet<usize>,
     reveal: &mut Option<usize>,
+    metric: SizeMetric,
 ) {
     let node = tree.node(id);
     let f = filter.to_lowercase();
@@ -1503,7 +1751,7 @@ fn show_tree_node(
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
-                egui::RichText::new(fmt_size(node.size))
+                egui::RichText::new(fmt_size(node.metric_size(metric)))
                     .color(egui::Color32::GRAY)
                     .size(11.5),
             );
@@ -1520,7 +1768,7 @@ fn show_tree_node(
     if show_children {
         // 按大小降序
         let mut children = node.children.clone();
-        children.sort_by_key(|&c| std::cmp::Reverse(tree.node(c).size));
+        children.sort_by_key(|&c| std::cmp::Reverse(tree.node(c).metric_size(metric)));
         for child in children {
             show_tree_node(
                 ui,
@@ -1532,6 +1780,7 @@ fn show_tree_node(
                 view_root,
                 expanded,
                 reveal,
+                metric,
             );
         }
     }
@@ -1732,13 +1981,16 @@ fn node_context_menu(ui: &mut egui::Ui, path: &std::path::Path) {
     }
 }
 
-/// 数据指纹：视角 / 节点数 / 根大小（不含画布尺寸，尺寸变化走防抖）。
-fn data_key(tree: &Tree, root: usize) -> u64 {
+/// 数据指纹：视角 / 节点数 / 根大小（两种口径）/ 口径（不含画布尺寸，尺寸变化走防抖）。
+fn data_key(tree: &Tree, root: usize, metric: SizeMetric) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     root.hash(&mut h);
     tree.nodes.len().hash(&mut h);
-    tree.node(tree.root).size.hash(&mut h);
+    let r = tree.node(tree.root);
+    r.size.hash(&mut h);
+    r.alloc.hash(&mut h);
+    (metric as u8).hash(&mut h);
     h.finish()
 }
 
@@ -1754,13 +2006,14 @@ fn paint_treemap(
     cache: &mut Option<LayoutCache>,
     kind: TreeKind,
     scanning: bool,
+    metric: SizeMetric,
 ) {
     let avail = ui.available_size();
     let (rect, _resp) = ui.allocate_exact_size(avail, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     let base = treemap::Rect::new(rect.left(), rect.top(), rect.width(), rect.height());
 
-    let dkey = data_key(tree, root);
+    let dkey = data_key(tree, root, metric);
     let (w_bits, h_bits) = (base.w.to_bits(), base.h.to_bits());
     let rebuild = match cache.as_ref() {
         None => true,
@@ -1782,7 +2035,7 @@ fn paint_treemap(
     };
     if rebuild {
         let mut list = Vec::new();
-        build_paint_list(tree, root, base, 0, &mut list);
+        build_paint_list(tree, root, base, 0, &mut list, metric);
         *cache = Some(LayoutCache {
             data_key: dkey,
             w_bits,
@@ -1854,11 +2107,15 @@ fn paint_treemap(
         if kind == TreeKind::Dirs {
             resp.context_menu(|ui| node_context_menu(ui, &child.path));
         }
+        // 悬浮：双口径不一致时同时显示（稀疏/压缩文件）
+        let size_txt = if child.alloc != child.size {
+            format!("{} / 占用 {}", fmt_size(child.size), fmt_size(child.alloc))
+        } else {
+            fmt_size(child.size)
+        };
         let resp = resp.on_hover_text(format!(
             "{} — {}（{} 个文件）",
-            child.name,
-            fmt_size(child.size),
-            child.files,
+            child.name, size_txt, child.files,
         ));
         match kind {
             TreeKind::Dirs => {
@@ -1896,6 +2153,7 @@ fn build_paint_list(
     rect: treemap::Rect,
     depth: usize,
     out: &mut Vec<PaintItem>,
+    metric: SizeMetric,
 ) {
     let node = tree.node(id);
     let to_egui = |r: &treemap::Rect| {
@@ -1920,7 +2178,7 @@ fn build_paint_list(
     let mut items: Vec<(usize, u64)> = node
         .children
         .iter()
-        .map(|&c| (c, tree.node(c).size))
+        .map(|&c| (c, tree.node(c).metric_size(metric)))
         .filter(|(_, s)| *s > 0)
         .collect();
     if items.is_empty() {
@@ -1950,7 +2208,7 @@ fn build_paint_list(
             (child_rect.w - 2.0).max(0.0),
             (child_rect.h - 2.0).max(0.0),
         );
-        build_paint_list(tree, child_id, inset, depth + 1, out);
+        build_paint_list(tree, child_id, inset, depth + 1, out, metric);
     }
 }
 
@@ -1994,6 +2252,7 @@ fn build_type_tree(ext_stats: &[(String, u64, u64)], root_name: String) -> Tree 
         name: root_name,
         path: PathBuf::new(),
         size: 0,
+        alloc: 0,
         files: 0,
         parent: 0,
         children: Vec::new(),
@@ -2026,6 +2285,7 @@ fn build_type_tree(ext_stats: &[(String, u64, u64)], root_name: String) -> Tree 
             name: cat.to_owned(),
             path: PathBuf::new(),
             size: bytes,
+            alloc: bytes,
             files: count,
             parent: 0,
             children: Vec::with_capacity(items.len()),
@@ -2033,6 +2293,7 @@ fn build_type_tree(ext_stats: &[(String, u64, u64)], root_name: String) -> Tree 
         });
         tree.nodes[0].children.push(cat_id);
         tree.nodes[0].size += bytes;
+        tree.nodes[0].alloc += bytes;
         tree.nodes[0].files += count;
         for (ext, count, bytes) in items {
             let display = if ext == "(无扩展名)" {
@@ -2045,6 +2306,7 @@ fn build_type_tree(ext_stats: &[(String, u64, u64)], root_name: String) -> Tree 
                 name: display,
                 path: PathBuf::new(),
                 size: bytes,
+                alloc: bytes,
                 files: count,
                 parent: cat_id,
                 children: Vec::new(),
