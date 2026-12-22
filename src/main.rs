@@ -6,6 +6,10 @@
 //!   右侧：squarified treemap / 大文件榜 / 文件类型 / 应用归因 / 清理建议 / 趋势
 //!   底部：状态栏（选中项明细 / 扫描进度）
 
+// GUI 子系统：双击/管理员方式启动时不再附带黑色控制台窗口；
+// CLI 模式下再通过 AttachConsole 挂回父终端输出。
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 mod attribution;
 mod clean;
 mod cli;
@@ -17,6 +21,7 @@ mod mft;
 mod model;
 mod scanner;
 mod treemap;
+mod watch;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,20 +33,20 @@ use eframe::egui;
 use model::{fmt_size, SizeMetric, Tree};
 use scanner::{list_drives, ScanCounter};
 
-/// 树图配色板（按一级目录着色）。
+/// 树图配色板（按一级目录着色）：明亮的暖色调。
 const PALETTE: [egui::Color32; 12] = [
-    egui::Color32::from_rgb(0x56, 0x9c, 0xd6), // 蓝
-    egui::Color32::from_rgb(0x4e, 0xc9, 0xb0), // 青
-    egui::Color32::from_rgb(0xc5, 0x86, 0xc0), // 紫
-    egui::Color32::from_rgb(0xce, 0x91, 0x78), // 橙
-    egui::Color32::from_rgb(0x9c, 0xdc, 0xfe), // 浅蓝
-    egui::Color32::from_rgb(0xdc, 0xdc, 0xaa), // 黄
-    egui::Color32::from_rgb(0x6a, 0x99, 0x55), // 绿
-    egui::Color32::from_rgb(0xd1, 0x69, 0x69), // 红
-    egui::Color32::from_rgb(0xb5, 0xce, 0xa8), // 灰绿
-    egui::Color32::from_rgb(0xff, 0xd7, 0x00), // 金
-    egui::Color32::from_rgb(0x4f, 0xc1, 0xff), // 天蓝
-    egui::Color32::from_rgb(0xa0, 0x79, 0xdb), // 深紫
+    egui::Color32::from_rgb(0xff, 0x6f, 0x59), // 珊瑚红
+    egui::Color32::from_rgb(0xff, 0x8c, 0x42), // 鲜橙
+    egui::Color32::from_rgb(0xff, 0xb1, 0x4e), // 蜜橙
+    egui::Color32::from_rgb(0xff, 0xce, 0x54), // 金黄
+    egui::Color32::from_rgb(0xf5, 0xd7, 0x6e), // 浅金
+    egui::Color32::from_rgb(0xe7, 0x6f, 0x51), // 赤陶
+    egui::Color32::from_rgb(0xe8, 0x5d, 0x75), // 玫红
+    egui::Color32::from_rgb(0xf4, 0xa2, 0x61), // 沙橙
+    egui::Color32::from_rgb(0xe9, 0xc4, 0x6a), // 姜黄
+    egui::Color32::from_rgb(0xd6, 0x45, 0x50), // 朱红
+    egui::Color32::from_rgb(0xff, 0x97, 0x70), // 蜜桃
+    egui::Color32::from_rgb(0xed, 0xb8, 0x8b), // 杏色
 ];
 
 /// 中央面板视图。
@@ -86,6 +91,12 @@ fn main() -> eframe::Result<()> {
     // 带参数时走 CLI 子命令（scan/report），否则启动图形界面
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
+        // windows 子系统下没有控制台：挂回父终端，scan/report 才能看到输出
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
         std::process::exit(cli::run(&args));
     }
     let options = eframe::NativeOptions {
@@ -192,6 +203,14 @@ struct DisknanaApp {
     dup_groups: Vec<dupes::DupGroup>,
     /// 应用图标纹理缓存：图标路径 → 加载结果（None = 提取失败，不再重试）。
     icon_textures: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    /// 深色模式（启动时读 theme.txt，切换时写回）。
+    dark_mode: bool,
+    /// 文件系统监听器（删除即时移除，其余变动防抖重扫）。
+    watcher: Option<watch::Watcher>,
+    /// 路径键 → 节点 id（供监听事件增量移除定位），扫描完成时重建。
+    by_path: HashMap<String, usize>,
+    /// 最近一次"需要重扫"的文件变动时间（防抖用）。
+    fs_dirty_since: Option<Instant>,
     /// 树图布局缓存；扫描中限频重建，窗口尺寸变化防抖重建。
     paint_cache: Option<LayoutCache>,
 }
@@ -205,6 +224,8 @@ struct LayoutCache {
     h_bits: u32,
     built: Instant,
     list: Vec<PaintItem>,
+    /// 色块光栅化纹理：每帧只画一张图，避免上万矩形逐帧三角化（拖拽卡顿的根因）。
+    texture: Option<egui::TextureHandle>,
 }
 
 /// 树图绘制项（布局缓存的元素）。
@@ -212,8 +233,10 @@ struct PaintItem {
     id: usize,
     rect: egui::Rect,
     depth: usize,
-    /// true = 叶子/空目录覆盖层（纯填充，无交互）；false = 常规块（填充+描边+交互）
+    /// true = 叶子/空目录覆盖层（纯填充，无交互）；false = 常规块
     leaf_overlay: bool,
+    /// 预排版标签（构建时排版，逐帧直接绘制，避免每帧 shaping）。
+    label: Option<(egui::Pos2, Arc<egui::Galley>)>,
 }
 
 impl DisknanaApp {
@@ -258,6 +281,10 @@ impl DisknanaApp {
             dup_rx: None,
             dup_groups: Vec::new(),
             icon_textures: HashMap::new(),
+            dark_mode: config::load_theme().unwrap_or(false),
+            watcher: None,
+            by_path: HashMap::new(),
+            fs_dirty_since: None,
             paint_cache: None,
         };
         // 默认选中系统盘（通常为 C）。
@@ -278,6 +305,13 @@ impl DisknanaApp {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.counter = Arc::new(ScanCounter::default());
         let root = PathBuf::from(format!("{}:\\", self.drives[self.drive_idx].letter));
+        // 监听目标跟随当前扫描盘
+        match &self.watcher {
+            Some(w) => w.set_root(root.clone()),
+            None => self.watcher = Some(watch::Watcher::new(root.clone())),
+        }
+        self.by_path.clear();
+        self.fs_dirty_since = None;
         let letter = self.drives[self.drive_idx].letter;
         self.can_mft = mft::can_open_volume(letter);
         self.scan_mode = if self.can_mft { "MFT 直读" } else { "目录遍历" };
@@ -376,6 +410,112 @@ impl DisknanaApp {
         }
     }
 
+    /// 处理文件系统监听事件：目录删除即时从树上摘除；其余变动防抖后自动重扫。
+    fn poll_watch(&mut self) {
+        let mut removed: Vec<PathBuf> = Vec::new();
+        let mut changed = false;
+        if let Some(w) = &self.watcher {
+            while let Some(ev) = w.try_recv() {
+                match ev.action {
+                    watch::WatchAction::Removed => removed.push(ev.path),
+                    watch::WatchAction::Changed => changed = true,
+                }
+            }
+        }
+        if !removed.is_empty() {
+            if self.scanning {
+                changed = true; // 扫描中无法安全增量移除，退化为重扫
+            } else {
+                self.prune_removed(&removed);
+            }
+        }
+        if changed {
+            self.fs_dirty_since = Some(Instant::now());
+        }
+        // 防抖：静默 2s 且距上次扫描开始 ≥15s 才自动重扫（避免下载等持续写入时反复扫）
+        if let Some(t) = self.fs_dirty_since {
+            let cooldown = self
+                .scan_started
+                .map(|s| s.elapsed() > std::time::Duration::from_secs(15))
+                .unwrap_or(true);
+            if !self.scanning
+                && t.elapsed() > std::time::Duration::from_secs(2)
+                && cooldown
+            {
+                self.fs_dirty_since = None;
+                self.start_scan();
+                self.status_msg = "检测到文件变动，已自动刷新".to_owned();
+            }
+        }
+    }
+
+    /// 监听事件：目录已被删除 → 即时从树上摘除（大小沿祖先回减），不等重扫。
+    fn prune_removed(&mut self, paths: &[PathBuf]) {
+        let Some(tree) = self.tree.as_mut() else {
+            return;
+        };
+        let mut pruned = 0usize;
+        for p in paths {
+            let key = model::path_key(p);
+            let Some(&id) = self.by_path.get(&key) else {
+                continue;
+            };
+            if id == tree.root {
+                continue;
+            }
+            let parent = tree.nodes[id].parent;
+            if parent >= tree.nodes.len() || !tree.nodes[parent].children.contains(&id) {
+                // 已随上层目录一起摘除
+                self.by_path.remove(&key);
+                continue;
+            }
+            // 收集子树 id（用于索引/选中状态清理）
+            let mut ids: HashSet<usize> = HashSet::new();
+            let mut stack = vec![id];
+            while let Some(cur) = stack.pop() {
+                if ids.insert(cur) {
+                    stack.extend_from_slice(&tree.nodes[cur].children);
+                }
+            }
+            for &n in &ids {
+                self.by_path.remove(&model::path_key(&tree.nodes[n].path));
+            }
+            let (size, alloc, files) = {
+                let n = &tree.nodes[id];
+                (n.size, n.alloc, n.files)
+            };
+            tree.nodes[parent].children.retain(|c| !ids.contains(c));
+            // 沿祖先回减大小
+            let mut cur = parent;
+            loop {
+                let n = &mut tree.nodes[cur];
+                n.size = n.size.saturating_sub(size);
+                n.alloc = n.alloc.saturating_sub(alloc);
+                n.files = n.files.saturating_sub(files);
+                if cur == tree.root {
+                    break;
+                }
+                let p = n.parent;
+                if p == cur || p >= tree.nodes.len() {
+                    break;
+                }
+                cur = p;
+            }
+            if self.selected.is_some_and(|s| ids.contains(&s)) {
+                self.selected = None;
+            }
+            if ids.contains(&self.view_root) {
+                self.view_root = tree.root;
+            }
+            self.expanded.retain(|e| !ids.contains(e));
+            pruned += 1;
+        }
+        if pruned > 0 {
+            self.paint_cache = None;
+            self.status_msg = format!("检测到 {pruned} 个目录已删除，已从视图移除");
+        }
+    }
+
     /// 扫描完成后：快照大文件榜/扩展名统计，计算应用归因、清理建议并记录历史。
     fn snapshot_stats(&mut self) {
         let mut top: Vec<(PathBuf, u64, Option<u64>)> = {
@@ -411,6 +551,13 @@ impl DisknanaApp {
         }
 
         if let Some(tree) = &self.tree {
+            // 监听事件增量移除用的路径索引
+            self.by_path = tree
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(id, n)| (model::path_key(&n.path), id))
+                .collect();
             self.apps = attribution::analyze(tree);
             let letter = self.drives[self.drive_idx].letter;
             self.clean_items = clean::suggestions(tree, letter);
@@ -1227,8 +1374,15 @@ impl DisknanaApp {
 
 impl eframe::App for DisknanaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 主题：亮色 / 深色
+        ctx.set_theme(if self.dark_mode {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
         self.poll_scan();
         self.poll_dupes();
+        self.poll_watch();
         if self.scanning {
             // 节流到约 10fps，避免满帧重绘拖慢交互
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1264,9 +1418,6 @@ impl eframe::App for DisknanaApp {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("◫ Disknana").strong().size(16.0));
-                ui.separator();
-
                 let drive_list = &self.drives;
                 let drive_idx = self.drive_idx;
                 let mut picked_drive: Option<usize> = None;
@@ -1299,8 +1450,30 @@ impl eframe::App for DisknanaApp {
                             } else {
                                 d.label.clone()
                             };
-                            if ui.selectable_label(drive_idx == i, text).clicked() {
+                            let resp = ui.selectable_label(drive_idx == i, text);
+                            if resp.clicked() {
                                 picked_drive = Some(i);
+                            }
+                            // 用量进度条：绿 <70%，橙 <90%，红 ≥90%
+                            if d.total > 0 {
+                                let used = (d.total - d.free) as f32 / d.total as f32;
+                                let w = resp.rect.width().max(140.0);
+                                let (bar, _) = ui.allocate_exact_size(
+                                    egui::vec2(w, 3.0),
+                                    egui::Sense::hover(),
+                                );
+                                let p = ui.painter();
+                                p.rect_filled(bar, 1.5, egui::Color32::from_black_alpha(40));
+                                let color = if used < 0.70 {
+                                    egui::Color32::from_rgb(0x43, 0xa0, 0x47)
+                                } else if used < 0.90 {
+                                    egui::Color32::from_rgb(0xfb, 0x8c, 0x00)
+                                } else {
+                                    egui::Color32::from_rgb(0xe5, 0x39, 0x35)
+                                };
+                                let mut fill = bar;
+                                fill.set_right(bar.left() + bar.width() * used);
+                                p.rect_filled(fill, 1.5, color);
                             }
                         }
                     });
@@ -1416,6 +1589,18 @@ impl eframe::App for DisknanaApp {
                         }
                     }
                     if ui
+                        .button(if self.dark_mode {
+                            "☀ 浅色"
+                        } else {
+                            "☾ 深色"
+                        })
+                        .on_hover_text("切换亮色 / 深色模式")
+                        .clicked()
+                    {
+                        self.dark_mode = !self.dark_mode;
+                        config::save_theme(self.dark_mode);
+                    }
+                    if ui
                         .button("⚙ 排除项")
                         .on_hover_text("配置扫描时跳过的目录/文件名")
                         .clicked()
@@ -1435,38 +1620,60 @@ impl eframe::App for DisknanaApp {
         // ── 排除规则设置窗口 ─────────────────────────────────────
         if self.show_excludes_win {
             let mut open = true;
-            egui::Window::new("扫描排除项")
+            egui::Window::new("⚙ 扫描排除项")
                 .open(&mut open)
+                .collapsible(false)
                 .resizable(true)
-                .default_size([380.0, 280.0])
+                .default_size([460.0, 360.0])
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.label(
                         egui::RichText::new(
                             "每行一个目录/文件名（不区分大小写），扫描时跳过；# 开头为注释。",
                         )
-                        .color(egui::Color32::GRAY)
+                        .color(ui.visuals().weak_text_color())
                         .size(11.5),
                     );
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.excludes_text)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(10)
-                                .code_editor(),
-                        );
-                    });
+                    ui.add_space(6.0);
+                    let rule_count = config::parse_excludes(&self.excludes_text).len();
+                    egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.excludes_text)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(14)
+                                        .code_editor(),
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button("保存").clicked() {
-                            self.status_msg = match config::save_excludes(&self.excludes_text) {
-                                Ok(()) => "排除项已保存，下次扫描生效".to_owned(),
-                                Err(e) => format!("保存失败：{e}"),
-                            };
-                        }
-                        if ui.button("保存并重新扫描").clicked()
-                            && config::save_excludes(&self.excludes_text).is_ok()
-                        {
-                            self.start_scan();
-                        }
+                        ui.label(
+                            egui::RichText::new(format!("{rule_count} 条规则"))
+                                .color(ui.visuals().weak_text_color())
+                                .size(11.5),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(egui::RichText::new("保存并重新扫描").strong())
+                                .clicked()
+                                && config::save_excludes(&self.excludes_text).is_ok()
+                            {
+                                self.show_excludes_win = false;
+                                self.start_scan();
+                            }
+                            if ui.button("保存").clicked() {
+                                self.status_msg = match config::save_excludes(&self.excludes_text)
+                                {
+                                    Ok(()) => "排除项已保存，下次扫描生效".to_owned(),
+                                    Err(e) => format!("保存失败：{e}"),
+                                };
+                            }
+                        });
                     });
                 });
             if !open {
@@ -1998,6 +2205,7 @@ fn data_key(tree: &Tree, root: usize, metric: SizeMetric) -> u64 {
 /// 重建策略：数据/视角变化立即重建（扫描中限频 500ms）；
 /// 仅画布尺寸变化（最大化/拖边框）防抖 120ms，过渡帧沿用旧布局。
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn paint_treemap(
     ui: &mut egui::Ui,
     tree: &Tree,
@@ -2009,7 +2217,8 @@ fn paint_treemap(
     metric: SizeMetric,
 ) {
     let avail = ui.available_size();
-    let (rect, _resp) = ui.allocate_exact_size(avail, egui::Sense::hover());
+    // 整幅区域一次交互，命中测试用缓存矩形做（不再为每个色块建 Response）
+    let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click());
     let painter = ui.painter_at(rect);
     let base = treemap::Rect::new(rect.left(), rect.top(), rect.width(), rect.height());
 
@@ -2035,118 +2244,185 @@ fn paint_treemap(
     };
     if rebuild {
         let mut list = Vec::new();
-        build_paint_list(tree, root, base, 0, &mut list, metric);
+        build_paint_list(tree, root, base, 0, &mut list, metric, &painter);
+        let texture = rasterize_treemap(tree, &list, rect).map(|img| {
+            ui.ctx()
+                .load_texture("treemap", img, egui::TextureOptions::LINEAR)
+        });
         *cache = Some(LayoutCache {
             data_key: dkey,
             w_bits,
             h_bits,
             built: Instant::now(),
             list,
+            texture,
         });
     }
-    let list = &cache.as_ref().unwrap().list;
+    let c = cache.as_ref().unwrap();
 
-    for item in list {
-        if item.leaf_overlay {
-            // 叶子覆盖层 / 空目录：纯填充，无交互
-            let color = if item.id == usize::MAX {
-                egui::Color32::DARK_GRAY
-            } else {
-                color_for(tree, item.id)
-                    .gamma_multiply(1.0 - (item.depth.min(6) as f32) * 0.09)
-            };
-            painter.rect_filled(item.rect, 0.0, color);
-            continue;
-        }
-
-        let child = tree.node(item.id);
-        let c_egui = item.rect;
-        let depth = item.depth;
-
-        let is_sel = *selected == Some(item.id);
-        let color =
-            color_for(tree, item.id).gamma_multiply(1.0 - (depth.min(5) as f32) * 0.10);
-        painter.rect_filled(c_egui, 0.0, color);
-        let stroke_color = if is_sel {
-            egui::Color32::WHITE
-        } else {
-            egui::Color32::from_black_alpha(120)
-        };
-        let stroke_width = if is_sel { 2.0 } else { 1.0_f32 };
-        painter.rect_stroke(
-            c_egui,
-            0.0,
-            egui::Stroke::new(stroke_width, stroke_color),
-            egui::StrokeKind::Inside,
+    // 每帧实际绘制：1 张纹理 + 少量预排版标签 + 选中描边
+    if let Some(tex) = &c.texture {
+        painter.image(
+            tex.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
         );
-
-        // 大格子显示标签
-        if c_egui.width() > 56.0 && c_egui.height() > 18.0 {
-            let name: String = child.name.chars().take(24).collect();
-            let galley = painter.layout_no_wrap(
-                name,
-                egui::FontId::proportional((11.5 - depth as f32).max(9.0)),
-                egui::Color32::from_black_alpha(190),
+    }
+    for item in &c.list {
+        if let Some((pos, galley)) = &item.label {
+            painter.galley(*pos, galley.clone(), egui::Color32::from_black_alpha(190));
+        }
+    }
+    if let Some(sel) = *selected {
+        if let Some(item) = c.list.iter().find(|i| i.id == sel && !i.leaf_overlay) {
+            painter.rect_stroke(
+                item.rect,
+                0.0,
+                egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
+                egui::StrokeKind::Inside,
             );
-            if galley.size().x < c_egui.width() - 8.0 && galley.size().y < c_egui.height() - 4.0 {
-                painter.galley(
-                    c_egui.left_top() + egui::vec2(4.0, 2.0),
-                    galley,
-                    egui::Color32::from_black_alpha(190),
-                );
+        }
+    }
+
+    // 命中测试：列表后画的在上层，倒序取第一个包含光标的块
+    let hit = |pos: egui::Pos2| -> Option<usize> {
+        c.list
+            .iter()
+            .rev()
+            .find(|i| i.id != usize::MAX && i.rect.contains(pos))
+            .map(|i| i.id)
+    };
+    let hovered = resp.hover_pos().and_then(hit);
+
+    // 右键菜单（仅目录树）
+    if kind == TreeKind::Dirs {
+        resp.context_menu(|ui| {
+            if let Some(id) = ui.ctx().pointer_interact_pos().and_then(hit) {
+                node_context_menu(ui, &tree.node(id).path);
             }
-        }
+        });
+    }
 
-        // 细条块不建交互对象（省 Response 开销，热点帧数千个矩形时差距明显）
-        if c_egui.width() < 6.0 || c_egui.height() < 6.0 {
-            continue;
-        }
-
-        // 悬浮明细 + 点击交互
-        let resp = ui.interact(c_egui, egui::Id::new(("tm", item.id)), egui::Sense::click());
-        if kind == TreeKind::Dirs {
-            resp.context_menu(|ui| node_context_menu(ui, &child.path));
-        }
-        // 悬浮：双口径不一致时同时显示（稀疏/压缩文件）
-        let size_txt = if child.alloc != child.size {
-            format!("{} / 占用 {}", fmt_size(child.size), fmt_size(child.alloc))
-        } else {
-            fmt_size(child.size)
-        };
-        let resp = resp.on_hover_text(format!(
-            "{} — {}（{} 个文件）",
-            child.name, size_txt, child.files,
-        ));
-        match kind {
-            TreeKind::Dirs => {
-                if resp.double_clicked() && !child.children.is_empty() {
-                    // 下钻（通知外层改 view_root —— 通过 selected 中转）
-                    *selected = Some(item.id);
-                    set_view_root(ui, item.id);
-                } else if resp.clicked() {
-                    *selected = Some(item.id);
+    match kind {
+        TreeKind::Dirs => {
+            if resp.double_clicked() {
+                if let Some(id) = hovered {
+                    if !tree.node(id).children.is_empty() {
+                        // 下钻（通知外层改 view_root —— 通过上下文中转）
+                        *selected = Some(id);
+                        set_view_root(ui, id);
+                    }
+                }
+            } else if resp.clicked() {
+                if let Some(id) = hovered {
+                    *selected = Some(id);
                     // 通知目录树展开祖先并滚动定位
                     ui.ctx()
-                        .data_mut(|d| d.insert_temp(egui::Id::new("reveal_node"), item.id));
-                }
-            }
-            TreeKind::Types => {
-                if resp.double_clicked()
-                    && child.children.is_empty()
-                    && child.name.starts_with('.')
-                {
-                    // 双击扩展名 → 切回目录模式并筛选
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(egui::Id::new("type_ext_filter"), child.name.clone()));
-                } else if resp.clicked() {
-                    *selected = Some(item.id);
+                        .data_mut(|d| d.insert_temp(egui::Id::new("reveal_node"), id));
                 }
             }
         }
+        TreeKind::Types => {
+            if resp.double_clicked() {
+                if let Some(id) = hovered {
+                    let n = tree.node(id);
+                    if n.children.is_empty() && n.name.starts_with('.') {
+                        // 双击扩展名 → 切回目录模式并筛选
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new("type_ext_filter"), n.name.clone())
+                        });
+                    }
+                }
+            } else if resp.clicked() {
+                if let Some(id) = hovered {
+                    *selected = Some(id);
+                }
+            }
+        }
+    }
+    // 悬浮：双口径不一致时同时显示（稀疏/压缩文件）
+    if let Some(id) = hovered {
+        let n = tree.node(id);
+        let size_txt = if n.alloc != n.size {
+            format!("{} / 占用 {}", fmt_size(n.size), fmt_size(n.alloc))
+        } else {
+            fmt_size(n.size)
+        };
+        resp.on_hover_text(format!("{} — {}（{} 个文件）", n.name, size_txt, n.files));
     }
 }
 
-/// 递归计算树图布局，产出扁平绘制列表（供缓存）。
+/// 把树图色块光栅化为一张纹理（布局重建时调用一次）。
+fn rasterize_treemap(tree: &Tree, list: &[PaintItem], base: egui::Rect) -> Option<egui::ColorImage> {
+    let w = base.width().round() as i32;
+    let h = base.height().round() as i32;
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    let (w, h) = (w as usize, h as usize);
+    let mut buf = vec![0u8; w * h * 4];
+    // 闭包借用 base/w/h，buf 作为参数传入
+    let fill = |buf: &mut [u8], r: egui::Rect, c: egui::Color32| {
+        let x0 = ((r.left() - base.left()).floor() as i32).clamp(0, w as i32);
+        let y0 = ((r.top() - base.top()).floor() as i32).clamp(0, h as i32);
+        let x1 = ((r.right() - base.left()).ceil() as i32).clamp(0, w as i32);
+        let y1 = ((r.bottom() - base.top()).ceil() as i32).clamp(0, h as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let row_len = (x1 - x0) as usize * 4;
+        let px = c.to_array();
+        let mut row = Vec::with_capacity(row_len);
+        for _ in 0..(x1 - x0) {
+            row.extend_from_slice(&px);
+        }
+        for y in y0 as usize..y1 as usize {
+            let start = (y * w + x0 as usize) * 4;
+            buf[start..start + row_len].copy_from_slice(&row);
+        }
+    };
+    for item in list {
+        let color = if item.leaf_overlay {
+            if item.id == usize::MAX {
+                egui::Color32::DARK_GRAY
+            } else {
+                color_for(tree, item.id).gamma_multiply(1.0 - (item.depth.min(6) as f32) * 0.09)
+            }
+        } else {
+            color_for(tree, item.id).gamma_multiply(1.0 - (item.depth.min(5) as f32) * 0.10)
+        };
+        fill(&mut buf, item.rect, color);
+        if !item.leaf_overlay {
+            // 1px 内侧描边（与原先矢量描边视觉一致）
+            let sc = egui::Color32::from_black_alpha(120);
+            let r = item.rect;
+            fill(
+                &mut buf,
+                egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, r.min.y + 1.0)),
+                sc,
+            );
+            fill(
+                &mut buf,
+                egui::Rect::from_min_max(egui::pos2(r.min.x, r.max.y - 1.0), r.max),
+                sc,
+            );
+            fill(
+                &mut buf,
+                egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 1.0, r.max.y)),
+                sc,
+            );
+            fill(
+                &mut buf,
+                egui::Rect::from_min_max(egui::pos2(r.max.x - 1.0, r.min.y), r.max),
+                sc,
+            );
+        }
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied([w, h], &buf))
+}
+
+/// 递归计算树图布局，产出扁平绘制列表（供缓存）；标签在构建时预排版。
 fn build_paint_list(
     tree: &Tree,
     id: usize,
@@ -2154,6 +2430,7 @@ fn build_paint_list(
     depth: usize,
     out: &mut Vec<PaintItem>,
     metric: SizeMetric,
+    painter: &egui::Painter,
 ) {
     let node = tree.node(id);
     let to_egui = |r: &treemap::Rect| {
@@ -2171,6 +2448,7 @@ fn build_paint_list(
             rect: egui_rect,
             depth,
             leaf_overlay: true,
+            label: None,
         });
         return;
     }
@@ -2188,6 +2466,7 @@ fn build_paint_list(
             rect: egui_rect,
             depth,
             leaf_overlay: true,
+            label: None,
         });
         return;
     }
@@ -2195,11 +2474,30 @@ fn build_paint_list(
 
     let layout = treemap::squarify(&items, rect);
     for (child_id, child_rect) in layout {
+        let c_egui = to_egui(&child_rect);
+        // 大格子预排版标签
+        let label = if c_egui.width() > 56.0 && c_egui.height() > 18.0 {
+            let child = tree.node(child_id);
+            let name: String = child.name.chars().take(24).collect();
+            let galley = painter.layout_no_wrap(
+                name,
+                egui::FontId::proportional((11.5 - depth as f32).max(9.0)),
+                egui::Color32::from_black_alpha(190),
+            );
+            if galley.size().x < c_egui.width() - 8.0 && galley.size().y < c_egui.height() - 4.0 {
+                Some((c_egui.left_top() + egui::vec2(4.0, 2.0), galley))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         out.push(PaintItem {
             id: child_id,
-            rect: to_egui(&child_rect),
+            rect: c_egui,
             depth,
             leaf_overlay: false,
+            label,
         });
         // 递归（留出描边间隙）
         let inset = treemap::Rect::new(
@@ -2208,7 +2506,7 @@ fn build_paint_list(
             (child_rect.w - 2.0).max(0.0),
             (child_rect.h - 2.0).max(0.0),
         );
-        build_paint_list(tree, child_id, inset, depth + 1, out, metric);
+        build_paint_list(tree, child_id, inset, depth + 1, out, metric, painter);
     }
 }
 

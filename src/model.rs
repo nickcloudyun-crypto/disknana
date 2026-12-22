@@ -34,6 +34,12 @@ impl DirNode {
     }
 }
 
+/// 路径归一化键：小写 + 去尾部反斜杠（用于监听事件路径与树节点匹配）。
+pub fn path_key(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().to_lowercase();
+    s.trim_end_matches('\\').to_owned()
+}
+
 #[derive(Debug, Default)]
 pub struct Tree {
     pub nodes: Vec<DirNode>,

@@ -37,6 +37,30 @@ pub fn save_excludes(text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
+fn theme_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|p| PathBuf::from(p).join("Disknana").join("theme.txt"))
+}
+
+/// 读取主题设置：true = 深色，None = 未设置。
+pub fn load_theme() -> Option<bool> {
+    match std::fs::read_to_string(theme_path()?).ok()?.trim() {
+        "dark" => Some(true),
+        "light" => Some(false),
+        _ => None,
+    }
+}
+
+/// 保存主题设置（失败静默，不阻塞界面）。
+pub fn save_theme(dark: bool) {
+    if let Some(path) = theme_path() {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, if dark { "dark" } else { "light" });
+    }
+}
+
 /// 解析为匹配用的小写名称集合。
 pub fn parse_excludes(text: &str) -> HashSet<String> {
     text.lines()
