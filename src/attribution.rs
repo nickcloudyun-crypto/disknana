@@ -244,13 +244,22 @@ pub fn find_app_icon_exe(dir: &std::path::Path, app_name: &str) -> Option<PathBu
 
 /// 分析目录树，输出按占用降序的应用列表。
 pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
-    let root_path = path_key(&tree.node(tree.root).path);
-
-    // 路径 → 节点 id 索引
+    // 路径 → 节点 id 索引：DFS 一次、前缀逐级下传，避免逐节点重建完整路径。
+    // 同时记录 AppData\Local|Roaming 目录的节点 id，供第 4 步 O(1) 判断父目录。
     let mut by_path: HashMap<String, usize> = HashMap::with_capacity(tree.nodes.len());
-    for (id, n) in tree.nodes.iter().enumerate() {
-        by_path.insert(path_key(&n.path), id);
+    let mut appdata_parents: HashSet<usize> = HashSet::new();
+    let mut stack = vec![(tree.root, tree.path_of(tree.root))];
+    while let Some((id, p)) = stack.pop() {
+        let pk = path_key(&p);
+        if pk.ends_with("\\appdata\\local") || pk.ends_with("\\appdata\\roaming") {
+            appdata_parents.insert(id);
+        }
+        by_path.insert(pk, id);
+        for &c in &tree.node(id).children {
+            stack.push((c, p.join(tree.node(c).name.as_str())));
+        }
     }
+    let root_path = path_key(&tree.path_of(tree.root));
 
     let entries = read_uninstall_entries();
     let mut apps: Vec<AppInfo> = Vec::new();
@@ -381,9 +390,8 @@ pub fn analyze(tree: &Tree) -> Vec<AppInfo> {
         if claimed.contains(&id) {
             continue;
         }
-        let parent = tree.node(n.parent);
-        let pk = path_key(&parent.path);
-        if !(pk.ends_with("\\appdata\\local") || pk.ends_with("\\appdata\\roaming")) {
+        // 父目录是 AppData\Local|Roaming 才参与归因（DFS 时已收集这些父节点 id）
+        if !appdata_parents.contains(&n.parent) {
             continue;
         }
         // 包管理器缓存/通用容器目录不算应用，直接归入“其他”

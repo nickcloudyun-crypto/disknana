@@ -488,7 +488,7 @@ impl DisknanaApp {
                 }
             }
             for &n in &ids {
-                self.by_path.remove(&model::path_key(&tree.nodes[n].path));
+                self.by_path.remove(&model::path_key(&tree.path_of(n)));
             }
             let (size, alloc, files) = {
                 let n = &tree.nodes[id];
@@ -561,13 +561,16 @@ impl DisknanaApp {
         }
 
         if let Some(tree) = &self.tree {
-            // 监听事件增量移除用的路径索引
-            self.by_path = tree
-                .nodes
-                .iter()
-                .enumerate()
-                .map(|(id, n)| (model::path_key(&n.path), id))
-                .collect();
+            // 监听事件增量移除用的路径索引（DFS 前缀累积，避免逐节点重建路径）
+            let mut by_path = HashMap::with_capacity(tree.nodes.len());
+            let mut stack = vec![(tree.root, tree.path_of(tree.root))];
+            while let Some((id, p)) = stack.pop() {
+                by_path.insert(model::path_key(&p), id);
+                for &c in &tree.node(id).children {
+                    stack.push((c, p.join(tree.node(c).name.as_str())));
+                }
+            }
+            self.by_path = by_path;
             self.apps = attribution::analyze(tree);
             let letter = self.drives[self.drive_idx].letter;
             self.clean_items = clean::suggestions(tree, letter);
@@ -575,12 +578,14 @@ impl DisknanaApp {
             // 记录历史：根 + 一级目录
             let root = tree.root;
             let mut entries: Vec<(String, u64)> = vec![(
-                tree.node(root).path.to_string_lossy().into_owned(),
+                tree.path_of(root).to_string_lossy().into_owned(),
                 tree.node(root).size,
             )];
             for &c in &tree.node(root).children {
-                let n = tree.node(c);
-                entries.push((n.path.to_string_lossy().into_owned(), n.size));
+                entries.push((
+                    tree.path_of(c).to_string_lossy().into_owned(),
+                    tree.node(c).size,
+                ));
             }
             history::append(letter, &entries);
             self.trend = history::load_trend(letter);
@@ -757,7 +762,7 @@ impl DisknanaApp {
         let p = self
             .tree
             .as_ref()
-            .and_then(|t| attribution::find_app_icon_exe(&t.node(node).path, name));
+            .and_then(|t| attribution::find_app_icon_exe(&t.path_of(node), name));
         self.app_exe_cache.insert(node, p.clone());
         p
     }
@@ -1068,8 +1073,8 @@ impl DisknanaApp {
             .auto_shrink([false; 2])
             .show(ui, |ui| {
                 for &(dir_id, bytes, count) in rows {
-                    let n = tree.node(dir_id);
-                    let path_str = n.path.to_string_lossy();
+                    let path_buf = tree.path_of(dir_id);
+                    let path_str = path_buf.to_string_lossy();
                     ui.horizontal(|ui| {
                         let resp = ui
                             .selectable_label(
@@ -1087,7 +1092,7 @@ impl DisknanaApp {
                                 ui.close_menu();
                             }
                             if ui.button("📂 打开所在位置").clicked() {
-                                Self::reveal_in_explorer(&n.path, false);
+                                Self::reveal_in_explorer(&path_buf, false);
                                 ui.close_menu();
                             }
                             if ui.button("📋 复制路径").clicked() {
@@ -1420,7 +1425,7 @@ impl DisknanaApp {
                         let n = tree.node(c);
                         out.push_str(&format!(
                             "{},{},{},{},{},{}\n",
-                            csv_field(&n.path.to_string_lossy()),
+                            csv_field(&tree.path_of(c).to_string_lossy()),
                             n.size,
                             fmt_size(n.size),
                             n.alloc,
@@ -1924,7 +1929,7 @@ impl eframe::App for DisknanaApp {
                     ));
                     ui.separator();
                     ui.label(
-                        egui::RichText::new(n.path.to_string_lossy())
+                        egui::RichText::new(tree.path_of(sel).to_string_lossy())
                             .color(egui::Color32::GRAY)
                             .size(11.0),
                     );
@@ -2014,11 +2019,10 @@ impl eframe::App for DisknanaApp {
                         let chain = tree.ancestors(self.view_root);
                         let last = *chain.last().unwrap_or(&self.view_root);
                         for id in &chain {
-                            let n = tree.node(*id);
                             let label = if *id == tree.root {
-                                n.path.to_string_lossy().into_owned()
+                                tree.path_of(*id).to_string_lossy().into_owned()
                             } else {
-                                n.name.clone()
+                                tree.node(*id).name.clone()
                             };
                             let btn = ui.selectable_label(*id == last, label);
                             if btn.clicked() {
@@ -2136,8 +2140,8 @@ fn show_tree_node(
     let f = filter.to_lowercase();
     let matches = f.is_empty()
         || node.name.to_lowercase().contains(&f)
-        || node
-            .path
+        || tree
+            .path_of(id)
             .to_string_lossy()
             .to_lowercase()
             .contains(&f);
@@ -2170,7 +2174,7 @@ fn show_tree_node(
         paint_folder_icon(ui);
 
         let label = if id == tree.root {
-            node.path.to_string_lossy().into_owned()
+            tree.path_of(id).to_string_lossy().into_owned()
         } else {
             ellipsize(&node.name, max_chars)
         };
@@ -2183,8 +2187,10 @@ fn show_tree_node(
             text
         };
         let resp = ui.selectable_label(is_sel, text);
-        resp.clone().on_hover_text(node.path.to_string_lossy());
-        resp.clone().context_menu(|ui| node_context_menu(ui, &node.path));
+        let node_path = tree.path_of(id);
+        resp.clone().on_hover_text(node_path.to_string_lossy());
+        resp.clone()
+            .context_menu(|ui| node_context_menu(ui, &node_path));
         if resp.double_clicked() {
             *selected = Some(id);
             *view_root = id;
@@ -2535,7 +2541,8 @@ fn paint_treemap(
     if kind == TreeKind::Dirs {
         resp.context_menu(|ui| {
             if let Some(id) = ui.ctx().pointer_interact_pos().and_then(hit) {
-                node_context_menu(ui, &tree.node(id).path);
+                let p = tree.path_of(id);
+                node_context_menu(ui, &p);
             }
         });
     } else {
@@ -2802,13 +2809,12 @@ fn category_of(ext: &str) -> &'static str {
 }
 
 /// 由扩展名统计合成一棵二级树：根 → 类型类别 → 扩展名，供"按文件类型"树图使用。
-/// 合成节点没有真实路径（path 为空），交互上不支持打开位置/下钻。
+/// 合成节点没有真实路径，交互上不支持打开位置/下钻。
 fn build_type_tree(ext_stats: &[(String, u64, u64)], root_name: String) -> Tree {
     let mut tree = Tree::default();
     tree.root = 0;
     tree.nodes.push(model::DirNode {
         name: root_name,
-        path: PathBuf::new(),
         size: 0,
         alloc: 0,
         files: 0,
@@ -2841,7 +2847,6 @@ fn build_type_tree(ext_stats: &[(String, u64, u64)], root_name: String) -> Tree 
         let cat_id = tree.nodes.len();
         tree.nodes.push(model::DirNode {
             name: cat.to_owned(),
-            path: PathBuf::new(),
             size: bytes,
             alloc: bytes,
             files: count,
@@ -2862,7 +2867,6 @@ fn build_type_tree(ext_stats: &[(String, u64, u64)], root_name: String) -> Tree 
             let eid = tree.nodes.len();
             tree.nodes.push(model::DirNode {
                 name: display,
-                path: PathBuf::new(),
                 size: bytes,
                 alloc: bytes,
                 files: count,

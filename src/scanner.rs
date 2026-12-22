@@ -174,10 +174,10 @@ pub fn list_drives() -> Vec<DriveInfo> {
 }
 
 /// 递归扫描之前的中间结构（子树完成后统一展平成 arena，避免多线程写 Vec）。
+/// 不存完整路径：扫描时路径按级传递，展平进 Tree 后由父链重建。
 #[derive(Debug)]
 pub struct RawNode {
     pub name: String,
-    pub path: PathBuf,
     pub size: u64,
     /// 实际占用（磁盘分配大小）；walker 模式下等于逻辑大小。
     pub alloc: u64,
@@ -207,7 +207,6 @@ pub fn scan(
 ) {
     let mut root_raw = RawNode {
         name: root.to_string_lossy().into_owned(),
-        path: root.clone(),
         size: 0,
         alloc: 0,
         files: 0,
@@ -299,7 +298,6 @@ pub fn append_tree(tree: &mut Tree, raw: RawNode, parent: usize) -> usize {
     let id = tree.nodes.len();
     tree.nodes.push(DirNode {
         name: raw.name,
-        path: raw.path,
         size: raw.size,
         alloc: raw.alloc,
         files: raw.files,
@@ -326,7 +324,6 @@ fn scan_dir(
         .unwrap_or_else(|| path.to_string_lossy().into_owned());
     let mut node = RawNode {
         name,
-        path: path.to_path_buf(),
         size: 0,
         alloc: 0,
         files: 0,

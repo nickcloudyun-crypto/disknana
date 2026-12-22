@@ -129,7 +129,7 @@ fn cmd_scan(letter: char, top: usize) -> i32 {
     children.sort_by_key(|&c| std::cmp::Reverse(tree.node(c).size));
     for c in children {
         let n = tree.node(c);
-        println!("{:<12} {:>10}  {}", fmt_size(n.size), n.files, n.path.display());
+        println!("{:<12} {:>10}  {}", fmt_size(n.size), n.files, tree.path_of(c).display());
     }
 
     // Top N 大文件
@@ -172,7 +172,7 @@ fn cmd_report(letter: char, format: &str) -> i32 {
                 let _ = writeln!(
                     out,
                     "  {{\"path\": \"{}\", \"size_bytes\": {}, \"file_count\": {}}}{}",
-                    esc(&n.path.to_string_lossy()),
+                    esc(&tree.path_of(*c).to_string_lossy()),
                     n.size,
                     n.files,
                     comma
@@ -184,11 +184,11 @@ fn cmd_report(letter: char, format: &str) -> i32 {
             let _ = writeln!(out, "路径,大小(字节),大小,文件数");
             for c in children {
                 let n = tree.node(c);
-                let path = n.path.to_string_lossy();
+                let path = tree.path_of(c).to_string_lossy().into_owned();
                 let field = if path.contains([',', '"']) {
                     format!("\"{}\"", path.replace('"', "\"\""))
                 } else {
-                    path.into_owned()
+                    path
                 };
                 let _ = writeln!(out, "{},{},{},{}", field, n.size, fmt_size(n.size), n.files);
             }

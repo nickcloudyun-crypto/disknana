@@ -43,10 +43,14 @@ pub fn suggestions(tree: &Tree, drive: char) -> Vec<CleanItem> {
         }
     }
 
-    // 各用户的临时目录：…\AppData\Local\Temp
+    // 各用户的临时目录：…\AppData\Local\Temp（按名字预筛，命中才重建路径）
     for (id, n) in tree.nodes.iter().enumerate() {
-        let key = n.path.to_string_lossy().to_lowercase();
-        if key.ends_with("\\appdata\\local\\temp") && n.size > 0 {
+        if !n.name.eq_ignore_ascii_case("temp") || n.size == 0 {
+            continue;
+        }
+        let path = tree.path_of(id);
+        let key = path.to_string_lossy().to_lowercase();
+        if key.ends_with("\\appdata\\local\\temp") {
             let user = key
                 .split('\\')
                 .nth(2)
@@ -54,7 +58,7 @@ pub fn suggestions(tree: &Tree, drive: char) -> Vec<CleanItem> {
                 .unwrap_or_default();
             items.push(CleanItem {
                 title: format!("用户临时文件（{}）", user),
-                path: n.path.clone(),
+                path,
                 size: n.size,
                 node: Some(id),
             });
@@ -65,16 +69,30 @@ pub fn suggestions(tree: &Tree, drive: char) -> Vec<CleanItem> {
     items
 }
 
+/// 按完整路径找节点：从根向下逐级按目录名（不区分大小写）匹配，O(深度)。
 fn find_by_path(tree: &Tree, path: &std::path::Path) -> Option<usize> {
+    let root_key = tree
+        .path_of(tree.root)
+        .to_string_lossy()
+        .to_lowercase()
+        .trim_end_matches('\\')
+        .to_owned();
     let key = path.to_string_lossy().to_lowercase();
     let key = key.trim_end_matches('\\');
-    tree.nodes.iter().position(|n| {
-        n.path
-            .to_string_lossy()
-            .to_lowercase()
-            .trim_end_matches('\\')
-            == key
-    })
+    if key == root_key {
+        return Some(tree.root);
+    }
+    let rel = key.strip_prefix(&root_key)?.trim_start_matches('\\');
+    let mut cur = tree.root;
+    for seg in rel.split('\\') {
+        let next = tree
+            .node(cur)
+            .children
+            .iter()
+            .find(|&&c| tree.node(c).name.to_lowercase() == seg)?;
+        cur = *next;
+    }
+    Some(cur)
 }
 
 /// 清空指定盘的回收站。不带 NOCONFIRMATION 标志，由 Windows 自己弹确认框；

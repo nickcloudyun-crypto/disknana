@@ -486,10 +486,10 @@ fn scan_inner(
 
     // 5. 从根记录递归构建 RawNode 树（跳过系统目录），流式发送一级子树
     let root_path = PathBuf::from(format!("{}:\\", letter));
-    let root_raw = build_tree(ROOT_RECORD, &dirs, &children_of, &ext_by_dir, excludes, &root_path);
+    let root_raw = build_tree(ROOT_RECORD, &dirs, &children_of, &ext_by_dir, excludes);
     let _ = tx.send(ScanMsg::Root(RawNode {
-        name: root_raw.name,
-        path: root_raw.path,
+        // 根节点 name 存完整根路径（"C:\"），供 Tree::path_of 重建
+        name: root_path.to_string_lossy().into_owned(),
         size: root_raw.size,
         alloc: root_raw.alloc,
         files: root_raw.files,
@@ -555,14 +555,10 @@ fn build_tree(
     children_of: &HashMap<u64, Vec<u64>>,
     ext_by_dir: &HashMap<u64, Vec<(u32, u64, u64)>>,
     excludes: &std::collections::HashSet<String>,
-    path: &std::path::Path,
 ) -> RawNode {
     let entry = dirs.get(&rec_num);
     let mut node = RawNode {
-        name: entry
-            .map(|e| e.name.clone())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned()),
-        path: path.to_path_buf(),
+        name: entry.map(|e| e.name.clone()).unwrap_or_default(),
         size: entry.map(|e| e.own_size).unwrap_or(0),
         alloc: entry.map(|e| e.own_alloc).unwrap_or(0),
         files: entry.map(|e| e.own_files).unwrap_or(0),
@@ -579,14 +575,7 @@ fn build_tree(
             if !excludes.is_empty() && excludes.contains(child_name.to_lowercase().as_str()) {
                 continue;
             }
-            let child = build_tree(
-                child_num,
-                dirs,
-                children_of,
-                ext_by_dir,
-                excludes,
-                &path.join(child_name),
-            );
+            let child = build_tree(child_num, dirs, children_of, ext_by_dir, excludes);
             node.size += child.size;
             node.alloc += child.alloc;
             node.files += child.files;

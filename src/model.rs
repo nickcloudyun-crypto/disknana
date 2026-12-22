@@ -12,8 +12,8 @@ pub enum SizeMetric {
 
 #[derive(Debug, Default)]
 pub struct DirNode {
+    /// 目录名；根节点例外，存完整根路径（如 "C:\"），供路径重建使用。
     pub name: String,
-    pub path: PathBuf,
     pub size: u64,
     /// 实际占用（磁盘分配大小）子树和；walker 模式下等于 size。
     pub alloc: u64,
@@ -49,6 +49,34 @@ pub struct Tree {
 impl Tree {
     pub fn node(&self, id: usize) -> &DirNode {
         &self.nodes[id]
+    }
+
+    /// 由父链 + 各节点目录名重建完整路径（根节点的 name 即完整根路径）。
+    /// 只在需要路径的交互点调用（定位/打开/导出），避免每节点常驻一份完整路径。
+    pub fn path_of(&self, id: usize) -> PathBuf {
+        let mut parts: Vec<&str> = Vec::new();
+        let mut cur = id;
+        while cur != self.root {
+            let n = &self.nodes[cur];
+            parts.push(n.name.as_str());
+            let p = n.parent;
+            if p == cur || p >= self.nodes.len() {
+                break;
+            }
+            cur = p;
+        }
+        let root = &self.nodes[self.root].name;
+        if parts.is_empty() {
+            return PathBuf::from(root.as_str());
+        }
+        let mut s =
+            String::with_capacity(root.len() + parts.iter().map(|p| p.len() + 1).sum::<usize>());
+        s.push_str(root.trim_end_matches('\\'));
+        for part in parts.iter().rev() {
+            s.push('\\');
+            s.push_str(part);
+        }
+        PathBuf::from(s)
     }
 
     /// 向上找到该节点所属的一级子目录 id（用于树图着色）。
@@ -97,3 +125,60 @@ pub fn fmt_size(bytes: u64) -> String {
     }
     format!("{:.1} {}", v, UNITS[i])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_tree() -> Tree {
+        // C:\ ── Users ── ZAE
+        let mut tree = Tree::default();
+        tree.root = 0;
+        tree.nodes.push(DirNode {
+            name: "C:\\".to_owned(),
+            parent: 0,
+            children: vec![1],
+            ..Default::default()
+        });
+        tree.nodes.push(DirNode {
+            name: "Users".to_owned(),
+            parent: 0,
+            children: vec![2],
+            ..Default::default()
+        });
+        tree.nodes.push(DirNode {
+            name: "ZAE".to_owned(),
+            parent: 1,
+            ..Default::default()
+        });
+        tree
+    }
+
+    #[test]
+    fn path_of_reconstructs_from_parent_chain() {
+        let tree = mk_tree();
+        assert_eq!(tree.path_of(0), PathBuf::from(r"C:\"));
+        assert_eq!(tree.path_of(1), PathBuf::from(r"C:\Users"));
+        assert_eq!(tree.path_of(2), PathBuf::from(r"C:\Users\ZAE"));
+    }
+
+    #[test]
+    fn path_of_folder_root_keeps_full_path() {
+        let mut tree = Tree::default();
+        tree.root = 0;
+        tree.nodes.push(DirNode {
+            name: r"D:\foo".to_owned(),
+            parent: 0,
+            children: vec![1],
+            ..Default::default()
+        });
+        tree.nodes.push(DirNode {
+            name: "bar".to_owned(),
+            parent: 0,
+            ..Default::default()
+        });
+        assert_eq!(tree.path_of(0), PathBuf::from(r"D:\foo"));
+        assert_eq!(tree.path_of(1), PathBuf::from(r"D:\foo\bar"));
+    }
+}
+
