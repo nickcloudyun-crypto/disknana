@@ -1,8 +1,12 @@
 [package]
 name = "disknana"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Windows 磁盘占用分析工具（树图可视化）"
+license = "MIT OR Apache-2.0"
+
+[build-dependencies]
+embed-resource = "3"
 
 [dependencies]
 blake3 = "1"

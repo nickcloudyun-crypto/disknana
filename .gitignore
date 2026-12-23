@@ -1,3 +1,7 @@
 /target
 **/*.rs.bk
 /dist
+# 本地构建工具二进制（windres 等，见 README「构建」一节），不入库；gcc-shim.rs 源码保留
+/tools/windres/windres.exe
+/tools/windres/gcc.exe
+/tools/windres/*.dll
