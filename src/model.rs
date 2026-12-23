@@ -131,7 +131,7 @@ mod tests {
     use super::*;
 
     fn mk_tree() -> Tree {
-        // C:\ ── Users ── ZAE
+        // C:\ ── Users ── Alice
         let mut tree = Tree::default();
         tree.root = 0;
         tree.nodes.push(DirNode {
@@ -147,7 +147,7 @@ mod tests {
             ..Default::default()
         });
         tree.nodes.push(DirNode {
-            name: "ZAE".to_owned(),
+            name: "Alice".to_owned(),
             parent: 1,
             ..Default::default()
         });
@@ -159,7 +159,7 @@ mod tests {
         let tree = mk_tree();
         assert_eq!(tree.path_of(0), PathBuf::from(r"C:\"));
         assert_eq!(tree.path_of(1), PathBuf::from(r"C:\Users"));
-        assert_eq!(tree.path_of(2), PathBuf::from(r"C:\Users\ZAE"));
+        assert_eq!(tree.path_of(2), PathBuf::from(r"C:\Users\Alice"));
     }
 
     #[test]
