@@ -20,7 +20,40 @@ Windows 磁盘占用分析工具：树图可视化 + 应用归因 + 重复文件
 
 见 Release 页，或直接用 `dist/disknana.exe`——单文件、零依赖（仅系统 DLL）、无需安装。
 
+- GitHub Releases：https://github.com/nickcloudyun-crypto/disknana/releases
+- Gitea Releases（国内镜像）：https://gitea.onedooneget.cn/meta/disknana/releases
+
 > 需要 MFT 直读模式时，右键 → 以管理员身份运行；普通模式也能用，只是扫描慢一些。
+
+## 功能截图
+
+**树图总览**：面积即占用，按一级目录着色；双击下钻、滚轮缩放、面包屑返回，悬浮查看详情。
+
+![树图](docs/screenshots/treemap.png)
+
+**大文件榜**：全盘文件按大小排序，逻辑大小 / 实际占用分列，路径一目了然。
+
+![大文件](docs/screenshots/big-files.png)
+
+**文件类型分布**：按扩展名聚合文件数与总大小，快速定位「什么类型的文件最占空间」。
+
+![文件类型](docs/screenshots/file-types.png)
+
+**应用占用归因**：注册表卸载项 + 便携应用目录 + 商店应用 + AppData 归并，标注来源与置信度，支持定位目录、卸载已安装应用。
+
+![应用](docs/screenshots/apps.png)
+
+**重复文件查找**：先按大小分组，同组计算 blake3 哈希；按系统目录风险分级，删除进回收站可恢复。
+
+![重复文件](docs/screenshots/dupes.png)
+
+**清理建议**：临时文件、回收站等安全清理项，仅提供建议与快捷入口，不会自动删除任何文件。
+
+![清理](docs/screenshots/clean.png)
+
+**占用趋势**：每次扫描记录快照，曲线 + 目录级增量对比，看磁盘空间去了哪。
+
+![趋势](docs/screenshots/trend.png)
 
 ## 自行构建
 
