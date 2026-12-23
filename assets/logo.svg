@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <clipPath id="badge"><rect width="512" height="512" rx="113"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="113" fill="#11141c" stroke="#3a4052" stroke-width="4"/>
+  <g clip-path="url(#badge)">
+    <rect x="79" y="79" width="220" height="230" rx="23" fill="#4f8cff"/>
+    <rect x="325" y="79" width="108" height="118" rx="23" fill="#2dd4bf"/>
+    <rect x="325" y="223" width="108" height="87" rx="23" fill="#f5a623"/>
+    <rect x="79" y="335" width="97" height="97" rx="23" fill="#a371f7"/>
+    <rect x="202" y="335" width="108" height="97" rx="23" fill="#f06292"/>
+    <rect x="335" y="335" width="97" height="97" rx="23" fill="#607d8b"/>
+    <!-- 右上月牙缺口：磁盘盘面暗示 -->
+    <circle cx="461" cy="51" r="82" fill="#11141c"/>
+    <path d="M 461 133 A 82 82 0 0 1 379 51" fill="none" stroke="#3a4052" stroke-width="4"/>
+  </g>
+</svg>

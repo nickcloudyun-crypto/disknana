@@ -28,3 +28,7 @@ opt-level = 3
 
 [profile.release]
 opt-level = 2
+lto = "fat"           # 全量 LTO：减小体积、去掉未用代码
+codegen-units = 1     # 单编译单元，配合 LTO 效果最佳
+strip = true          # 去掉符号表
+panic = "abort"       # 不带 unwinding 运行时，单 exe 不依赖 libgcc DLL

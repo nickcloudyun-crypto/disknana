@@ -244,7 +244,8 @@ struct PaintItem {
     /// true = 叶子/空目录覆盖层（纯填充，无交互）；false = 常规块
     leaf_overlay: bool,
     /// 预排版标签（构建时排版，逐帧直接绘制，避免每帧 shaping）。
-    label: Option<(egui::Pos2, Arc<egui::Galley>)>,
+    /// 可多行：第一行名称，第二行大小。
+    labels: Vec<(egui::Pos2, Arc<egui::Galley>)>,
 }
 
 impl DisknanaApp {
@@ -2512,7 +2513,7 @@ fn paint_treemap(
         );
     }
     for item in &c.list {
-        if let Some((pos, galley)) = &item.label {
+        for (pos, galley) in &item.labels {
             painter.galley(*pos, galley.clone(), egui::Color32::from_black_alpha(190));
         }
     }
@@ -2709,7 +2710,7 @@ fn build_paint_list(
             rect: egui_rect,
             depth,
             leaf_overlay: true,
-            label: None,
+            labels: Vec::new(),
         });
         return;
     }
@@ -2727,7 +2728,7 @@ fn build_paint_list(
             rect: egui_rect,
             depth,
             leaf_overlay: true,
-            label: None,
+            labels: Vec::new(),
         });
         return;
     }
@@ -2736,29 +2737,56 @@ fn build_paint_list(
     let layout = treemap::squarify(&items, rect);
     for (child_id, child_rect) in layout {
         let c_egui = to_egui(&child_rect);
-        // 大格子预排版标签
-        let label = if c_egui.width() > 56.0 && c_egui.height() > 18.0 {
+        // 预排版标签：名称（超宽省略号截断）+ 高度允许时第二行大小
+        let mut labels: Vec<(egui::Pos2, Arc<egui::Galley>)> = Vec::new();
+        if c_egui.width() > 36.0 && c_egui.height() > 16.0 {
             let child = tree.node(child_id);
-            let name: String = child.name.chars().take(24).collect();
-            let galley = painter.layout_no_wrap(
-                name,
-                egui::FontId::proportional((11.5 - depth as f32).max(9.0)),
-                egui::Color32::from_black_alpha(190),
-            );
-            if galley.size().x < c_egui.width() - 8.0 && galley.size().y < c_egui.height() - 4.0 {
-                Some((c_egui.left_top() + egui::vec2(4.0, 2.0), galley))
+            let font = egui::FontId::proportional((11.5 - depth as f32).max(9.0));
+            // 文字色按底色明暗自适应（暗底白字、亮底黑字）
+            let bg = color_for(tree, child_id)
+                .gamma_multiply(1.0 - (depth.min(5) as f32) * 0.10);
+            let lum = 0.2126 * bg.r() as f32 + 0.7152 * bg.g() as f32 + 0.0722 * bg.b() as f32;
+            let fg = if lum > 140.0 {
+                egui::Color32::from_black_alpha(210)
             } else {
-                None
+                egui::Color32::from_white_alpha(235)
+            };
+            let max_w = c_egui.width() - 8.0;
+            let name = &child.name;
+            let full = painter.layout_no_wrap(name.clone(), font.clone(), fg);
+            let galley = if full.size().x <= max_w {
+                full
+            } else {
+                // 按比例估算可放下的字符数，追加省略号
+                let n_chars = name.chars().count();
+                let keep =
+                    ((max_w / full.size().x) * n_chars as f32) as usize;
+                let keep = keep.saturating_sub(1).clamp(1, n_chars.saturating_sub(1));
+                let t: String = name.chars().take(keep).collect();
+                painter.layout_no_wrap(format!("{t}…"), font.clone(), fg)
+            };
+            if galley.size().x <= max_w && galley.size().y < c_egui.height() - 4.0 {
+                labels.push((c_egui.left_top() + egui::vec2(4.0, 2.0), galley));
+                // 高度足够时第二行显示大小
+                let size_font = egui::FontId::proportional((10.0 - depth as f32).max(8.5));
+                let size_g = painter.layout_no_wrap(
+                    fmt_size(child.metric_size(metric)),
+                    size_font,
+                    fg.gamma_multiply(0.75),
+                );
+                let need = labels[0].1.size().y + 1.0 + size_g.size().y;
+                if need < c_egui.height() - 6.0 && size_g.size().x <= max_w {
+                    let y = c_egui.top() + 2.0 + labels[0].1.size().y + 1.0;
+                    labels.push((egui::pos2(c_egui.left() + 4.0, y), size_g));
+                }
             }
-        } else {
-            None
-        };
+        }
         out.push(PaintItem {
             id: child_id,
             rect: c_egui,
             depth,
             leaf_overlay: false,
-            label,
+            labels,
         });
         // 递归（留出描边间隙）
         let inset = treemap::Rect::new(
