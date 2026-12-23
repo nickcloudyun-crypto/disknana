@@ -20,8 +20,7 @@ Windows 磁盘占用分析工具：树图可视化 + 应用归因 + 重复文件
 
 见 Release 页，或直接用 `dist/disknana.exe`——单文件、零依赖（仅系统 DLL）、无需安装。
 
-- GitHub Releases：https://github.com/nickcloudyun-crypto/disknana/releases
-- Gitea Releases（国内镜像）：https://gitea.onedooneget.cn/meta/disknana/releases
+- Releases：https://github.com/nickcloudyun-crypto/disknana/releases
 
 > 需要 MFT 直读模式时，右键 → 以管理员身份运行；普通模式也能用，只是扫描慢一些。
 
