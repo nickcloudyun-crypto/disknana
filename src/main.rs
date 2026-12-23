@@ -29,7 +29,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
-use eframe::egui;
 use model::{fmt_size, SizeMetric, Tree};
 use scanner::{list_drives, ScanCounter};
 
@@ -87,7 +86,7 @@ enum TreeKind {
     Types,
 }
 
-fn main() -> eframe::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 带参数时走 CLI 子命令（scan/report），否则启动图形界面
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.is_empty() {
@@ -99,20 +98,41 @@ fn main() -> eframe::Result<()> {
         }
         std::process::exit(cli::run(&args));
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([900.0, 560.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Disknana",
-        options,
-        Box::new(|cc| {
-            load_cjk_font(&cc.egui_ctx);
-            Ok(Box::new(DisknanaApp::new()))
-        }),
-    )
+    // 单实例守卫：已有 GUI 实例则激活其窗口并退出，避免双开互相干扰
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        let name: Vec<u16> = "Local\\disknana-gui"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let h = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+        if !h.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let title: Vec<u16> = "Disknana".encode_utf16().chain(Some(0)).collect();
+            let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+            if !hwnd.is_null() {
+                unsafe {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            std::process::exit(0);
+        }
+        // 句柄是原始指针、无析构，不关闭即随进程生命周期存活，退出时系统回收
+        let _guard = h;
+    }
+    let settings = egui_software_backend::SoftwareBackendAppConfiguration::new()
+        .title(Some("Disknana".to_owned()))
+        .inner_size(Some(egui::vec2(1280.0, 800.0)));
+    egui_software_backend::run_app_with_software_backend(settings, |ctx| {
+        load_cjk_font(&ctx);
+        DisknanaApp::new()
+    })?;
+    Ok(())
 }
 
 /// 加载系统中文字体（微软雅黑），否则 CJK 字符显示为方块。
@@ -1090,15 +1110,15 @@ impl DisknanaApp {
                         resp.context_menu(|ui| {
                             if ui.button("🌲 跳转到目录树").clicked() {
                                 goto_request(ui, dir_id);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("📂 打开所在位置").clicked() {
                                 Self::reveal_in_explorer(&path_buf, false);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("📋 复制路径").clicked() {
-                                ui.ctx().copy_text(path_str.clone().into_owned());
-                                ui.close_menu();
+                                copy_to_clipboard(&path_str);
+                                ui.close();
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1365,7 +1385,7 @@ impl DisknanaApp {
                                     .clicked()
                                 {
                                     confirm = Some(vec![path.clone()]);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             });
                             if resp.clicked() {
@@ -1536,8 +1556,9 @@ impl DisknanaApp {
     }
 }
 
-impl eframe::App for DisknanaApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl egui_software_backend::App for DisknanaApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
+        let ctx = ui.ctx().clone();
         // 主题：亮色 / 深色
         ctx.set_theme(if self.dark_mode {
             egui::Theme::Dark
@@ -1548,11 +1569,11 @@ impl eframe::App for DisknanaApp {
         self.poll_dupes();
         self.poll_watch();
         if self.scanning {
-            // 节流到约 10fps，避免满帧重绘拖慢交互
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            // 节流到约 4fps：软件渲染每帧都是 CPU 开销，扫描期间让核
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         if self.dup_running {
-            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
         }
 
         // 树图双击下钻请求（由 paint_node 写入上下文）。
@@ -1588,7 +1609,7 @@ impl eframe::App for DisknanaApp {
         }
 
         // ── 顶部工具栏 ──────────────────────────────────────────
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+        egui::Panel::top("toolbar").show_inside(ui, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 let drive_list = &self.drives;
@@ -1802,7 +1823,7 @@ impl eframe::App for DisknanaApp {
                 .resizable(true)
                 .default_size([460.0, 360.0])
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     ui.label(
                         egui::RichText::new(
                             "每行一个目录/文件名（不区分大小写），扫描时跳过；# 开头为注释。",
@@ -1875,7 +1896,7 @@ impl eframe::App for DisknanaApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     ui.label(format!(
                         "将把以下 {} 个重复文件移入回收站（可恢复），释放 {}：",
                         files.len(),
@@ -1917,7 +1938,7 @@ impl eframe::App for DisknanaApp {
         }
 
         // ── 底部状态栏 ──────────────────────────────────────────
-        egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
+        egui::Panel::bottom("statusbar").show_inside(ui, |ui| {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 if let (Some(tree), Some(sel)) = (&self.tree, self.selected) {
@@ -1970,11 +1991,11 @@ impl eframe::App for DisknanaApp {
         });
 
         // ── 左侧：目录树 / 类型分布（按文件类型模式下切换）────────
-        egui::SidePanel::left("tree_panel")
+        egui::Panel::left("tree_panel")
             .resizable(true)
-            .default_width(320.0)
-            .width_range(200.0..=480.0)
-            .show(ctx, |ui| {
+            .default_size(320.0)
+            .size_range(200.0..=480.0)
+            .show_inside(ui, |ui| {
                 ui.add_space(4.0);
                 if self.view == View::Treemap && self.color_mode == ColorMode::FileType {
                     self.show_type_distribution(ui);
@@ -2013,7 +2034,7 @@ impl eframe::App for DisknanaApp {
 
         // ── 中央：面包屑（仅目录树图）+ 当前视图 ─────────────────
         if self.view == View::Treemap && self.color_mode == ColorMode::TopDir {
-            egui::TopBottomPanel::top("breadcrumb").show(ctx, |ui| {
+            egui::Panel::top("breadcrumb").show_inside(ui, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if let Some(tree) = &self.tree {
@@ -2039,7 +2060,7 @@ impl eframe::App for DisknanaApp {
             });
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show_inside(ui, |ui| {
             match self.view {
                 View::Treemap => match self.color_mode {
                     ColorMode::TopDir => {
@@ -2419,15 +2440,43 @@ fn csv_field(s: &str) -> String {
     }
 }
 
+/// 复制文本到系统剪贴板（软件渲染后端未集成 clipboard，直接走 Win32）。
+#[cfg(windows)]
+fn copy_to_clipboard(text: &str) {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let h = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+        if !h.is_null() {
+            let p = GlobalLock(h);
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p as *mut u16, wide.len());
+                GlobalUnlock(h);
+                SetClipboardData(CF_UNICODETEXT, h); // 成功后句柄所有权移交系统
+            }
+        }
+        CloseClipboard();
+    }
+}
+
 /// 目录节点右键菜单：打开位置 / 复制路径。
 fn node_context_menu(ui: &mut egui::Ui, path: &std::path::Path) {
     if ui.button("📂 在资源管理器中打开").clicked() {
         DisknanaApp::reveal_in_explorer(path, path.is_file());
-        ui.close_menu();
+        ui.close();
     }
     if ui.button("📋 复制路径").clicked() {
-        ui.ctx().copy_text(path.to_string_lossy().into_owned());
-        ui.close_menu();
+        copy_to_clipboard(&path.to_string_lossy());
+        ui.close();
     }
 }
 
@@ -2553,7 +2602,7 @@ fn paint_treemap(
                 let n = tree.node(id);
                 if ui.button("🔍 在左侧查看分布").clicked() {
                     *selected = Some(id);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if n.children.is_empty() && n.name.starts_with('.') {
                     if ui
@@ -2564,12 +2613,12 @@ fn paint_treemap(
                         ui.ctx().data_mut(|d| {
                             d.insert_temp(egui::Id::new("type_ext_filter"), n.name.clone())
                         });
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 if ui.button("📋 复制名称").clicked() {
-                    ui.ctx().copy_text(n.name.clone());
-                    ui.close_menu();
+                    copy_to_clipboard(&n.name);
+                    ui.close();
                 }
             }
         });
@@ -2577,6 +2626,20 @@ fn paint_treemap(
 
     match kind {
         TreeKind::Dirs => {
+            // 滚轮缩放：上滚下钻到悬停块，下滚回到上一级（面包屑同样可返回）
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if resp.hovered() && scroll != 0.0 {
+                if scroll > 0.0 {
+                    if let Some(id) = hovered {
+                        if !tree.node(id).children.is_empty() && id != root {
+                            *selected = Some(id);
+                            set_view_root(ui, id);
+                        }
+                    }
+                } else if root != tree.root {
+                    set_view_root(ui, tree.node(root).parent);
+                }
+            }
             if resp.double_clicked() {
                 if let Some(id) = hovered {
                     if !tree.node(id).children.is_empty() {
@@ -2611,7 +2674,10 @@ fn paint_treemap(
         } else {
             fmt_size(n.size)
         };
-        resp.on_hover_text(format!("{} — {}（{} 个文件）", n.name, size_txt, n.files));
+        resp.on_hover_text(format!(
+            "{} — {}（{} 个文件）\n滚轮：缩放 · 双击：下钻",
+            n.name, size_txt, n.files
+        ));
     }
 }
 
@@ -2781,6 +2847,12 @@ fn build_paint_list(
                 }
             }
         }
+        // 标签占据的高度带：子块内嵌布局从标签带下方开始，父子标签不再重叠
+        let label_band: f32 = if labels.is_empty() {
+            0.0
+        } else {
+            labels.iter().map(|(_, g)| g.size().y).sum::<f32>() + 4.0
+        };
         out.push(PaintItem {
             id: child_id,
             rect: c_egui,
@@ -2788,12 +2860,12 @@ fn build_paint_list(
             leaf_overlay: false,
             labels,
         });
-        // 递归（留出描边间隙）
+        // 递归（留出描边间隙 + 标签带）
         let inset = treemap::Rect::new(
             child_rect.x + 1.0,
-            child_rect.y + 1.0,
+            child_rect.y + 1.0 + label_band,
             (child_rect.w - 2.0).max(0.0),
-            (child_rect.h - 2.0).max(0.0),
+            (child_rect.h - 2.0 - label_band).max(0.0),
         );
         build_paint_list(tree, child_id, inset, depth + 1, out, metric, painter);
     }

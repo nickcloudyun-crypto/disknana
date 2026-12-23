@@ -75,16 +75,18 @@ pub fn find(
 
     // 3. 抽样预筛：只哈希文件头尾各 64KB。抽样不同的文件不可能完全相同，
     //    直接排除，避免对几十 GB 候选做全量读取（IO 是瓶颈）。
-    let sampled: Vec<(PathBuf, u64, Option<[u8; 32]>)> = candidates
-        .par_iter()
-        .map(|(path, size)| {
-            if cancel.load(Ordering::Relaxed) {
-                return (path.clone(), *size, None);
-            }
-            let h = sample_hash(path, *size);
-            (path.clone(), *size, h)
-        })
-        .collect();
+    let sampled: Vec<(PathBuf, u64, Option<[u8; 32]>)> = crate::scanner::work_pool().install(|| {
+        candidates
+            .par_iter()
+            .map(|(path, size)| {
+                if cancel.load(Ordering::Relaxed) {
+                    return (path.clone(), *size, None);
+                }
+                let h = sample_hash(path, *size);
+                (path.clone(), *size, h)
+            })
+            .collect()
+    });
     let mut by_sample: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
     for (path, size, h) in sampled {
         if let Some(h) = h {
@@ -105,17 +107,19 @@ pub fn find(
     prog.total_bytes.store(full_total, Ordering::Relaxed);
 
     // 4. 并行全量哈希（仅抽样碰撞的少数文件）
-    let hashed: Vec<(PathBuf, u64, Option<[u8; 32]>)> = full_candidates
-        .par_iter()
-        .map(|(path, size)| {
-            if cancel.load(Ordering::Relaxed) {
-                return (path.clone(), *size, None);
-            }
-            let h = hash_file(path);
-            prog.hashed_bytes.fetch_add(*size, Ordering::Relaxed);
-            (path.clone(), *size, h)
-        })
-        .collect();
+    let hashed: Vec<(PathBuf, u64, Option<[u8; 32]>)> = crate::scanner::work_pool().install(|| {
+        full_candidates
+            .par_iter()
+            .map(|(path, size)| {
+                if cancel.load(Ordering::Relaxed) {
+                    return (path.clone(), *size, None);
+                }
+                let h = hash_file(path);
+                prog.hashed_bytes.fetch_add(*size, Ordering::Relaxed);
+                (path.clone(), *size, h)
+            })
+            .collect()
+    });
 
     // 5. 按 (大小, 哈希) 聚合
     let mut by_hash: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
@@ -184,11 +188,13 @@ fn collect_dir(
             }
         }
     }
-    let mut nested: Vec<(PathBuf, u64)> = subdirs
-        .par_iter()
-        .map(|d| collect_dir(d, cancel, excludes, prog))
-        .flatten()
-        .collect();
+    let mut nested: Vec<(PathBuf, u64)> = crate::scanner::work_pool().install(|| {
+        subdirs
+            .par_iter()
+            .map(|d| collect_dir(d, cancel, excludes, prog))
+            .flatten()
+            .collect()
+    });
     files.append(&mut nested);
     files
 }

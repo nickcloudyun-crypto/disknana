@@ -6,7 +6,9 @@ description = "Windows 磁盘占用分析工具（树图可视化）"
 
 [dependencies]
 blake3 = "1"
-eframe = "0.31"
+egui = "0.34"
+# CPU 软件渲染后端（winit + softbuffer）：不加载 GPU 驱动，内存基线远低于 glow/wgpu
+egui_software_backend = { version = "0.0.3", features = ["rayon"] }
 rayon = "1"
 trash = "3"
 winreg = "0.52"
@@ -16,7 +18,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_IO",
+    "Win32_System_Memory",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

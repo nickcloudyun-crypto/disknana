@@ -1,7 +1,5 @@
 //! 从 exe / ico 文件提取 32×32 RGBA 图标（仅 Windows 有效）。
 
-use eframe::egui;
-
 #[cfg(windows)]
 pub fn extract_icon_rgba(path: &std::path::Path) -> Option<egui::ColorImage> {
     use std::os::windows::ffi::OsStrExt;

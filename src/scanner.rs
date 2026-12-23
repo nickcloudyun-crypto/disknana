@@ -187,6 +187,20 @@ pub struct RawNode {
     pub ext_own: Vec<(u32, u64, u64)>,
 }
 
+/// 扫描/查重专用线程池：留 2 核给 UI（软件渲染全靠 CPU），避免扫描期间界面卡顿。
+pub fn work_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(cores.saturating_sub(2).max(1))
+            .build()
+            .expect("build work thread pool")
+    })
+}
+
 /// 流式扫描消息。
 pub enum ScanMsg {
     /// 根节点就绪（仅含根目录直属文件的大小）。
@@ -249,10 +263,12 @@ pub fn scan(
     counter.merge_ext(local_ext);
     let _ = tx.send(ScanMsg::Root(root_raw));
 
-    // 并行扫描子目录，完成一个发送一个
-    subdirs.par_iter().for_each(|p| {
-        let raw = scan_dir(p, cancel, counter, excludes);
-        let _ = tx.send(ScanMsg::Dir(raw));
+    // 并行扫描子目录，完成一个发送一个（专用线程池，留核给 UI 渲染）
+    work_pool().install(|| {
+        subdirs.par_iter().for_each(|p| {
+            let raw = scan_dir(p, cancel, counter, excludes);
+            let _ = tx.send(ScanMsg::Dir(raw));
+        });
     });
     let _ = tx.send(ScanMsg::Done);
 }
@@ -368,10 +384,12 @@ fn scan_dir(
 
     counter.dirs.fetch_add(1, Ordering::Relaxed);
 
-    let children: Vec<RawNode> = subdirs
-        .par_iter()
-        .map(|p| scan_dir(p, cancel, counter, excludes))
-        .collect();
+    let children: Vec<RawNode> = work_pool().install(|| {
+        subdirs
+            .par_iter()
+            .map(|p| scan_dir(p, cancel, counter, excludes))
+            .collect()
+    });
     for child in &children {
         node.size += child.size;
         node.alloc += child.alloc;
